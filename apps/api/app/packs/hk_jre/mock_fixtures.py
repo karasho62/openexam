@@ -54,7 +54,11 @@ def _detect_variant(
         return 0
     if topic_hint:
         hint = topic_hint.lower()
-        if any(k in hint for k in ("長者", "安老", "福利", "elderly", "welfare", "ai", "school", "education")):
+        if any(k in hint for k in ("冷氣", "商廈", "能源", "貨運", "物流", "cooling", "freight", "logistics")):
+            return 0
+        if any(k in hint for k in ("長者", "安老", "居家照護", "福利", "elderly", "welfare", "school", "education")) or re.search(
+            r"\bai\b", hint
+        ):
             return 1
     return variant % 2
 
@@ -919,12 +923,103 @@ def _build_paper_variant_1(difficulty_mode: str, as_of_date: str) -> dict[str, A
 
 
 def get_mock_clusters(articles: list[dict[str, Any]], as_of_date: str) -> dict[str, Any]:
-    """Return 4 clean-room HK JRE policy clusters mapped to real supplied article IDs where available."""
-    article_ids = [int(a["id"]) for a in articles if a.get("id") is not None]
-    slice_a = article_ids[:2] if article_ids else []
-    slice_b = article_ids[2:4] if len(article_ids) >= 4 else article_ids[:2]
-    slice_c = article_ids[4:6] if len(article_ids) >= 6 else article_ids[:1]
-    slice_d = article_ids[6:8] if len(article_ids) >= 8 else article_ids[-2:]
+    """Return clean-room HK JRE policy clusters.
+
+    When real crawled articles are provided, clusters them directly into policy
+    tensions anchored on actual headlines and source IDs so live HK RSS crawls
+    immediately populate the Policy Radar even under MockProvider. When empty
+    (initial empty-DB bootstrap), returns 4 curated clean-room showcase clusters.
+    """
+    if articles:
+        archetype_rules: list[tuple[str, str, str, list[str], tuple[str, ...]]] = [
+            (
+                "welfare_distribution",
+                "民生與福利資源配置焦點",
+                "Welfare, Healthcare & Housing Policy Focus",
+                ["勞工及福利局", "醫務衞生局", "房屋局", "基層及長者市民", "社會服務機構"],
+                ("醫療", "醫院", "公屋", "房屋", "長者", "福利", "綜援", "津貼", "基層", "housing", "hospital", "health", "elderly", "welfare"),
+            ),
+            (
+                "economy_industry",
+                "經濟轉型、公共財政與產業政策焦點",
+                "Economic Competitiveness, Budget & Industry Focus",
+                ["財政司司長辦公室", "商務及經濟發展局", "本地中小企", "金融及旅遊業界", "納稅人"],
+                ("經濟", "財政", "預算", "貿易", "金融", "旅遊", "盛事", "機場", "港口", "股市", "economy", "trade", "finance", "tourism", "budget", "market"),
+            ),
+            (
+                "regulation_freedom",
+                "公共規管、執法與營商彈性焦點",
+                "Public Regulation, Safety & Market Freedom Focus",
+                ["相關政策局及執法部門", "業界商會", "前線從業員", "消費者及市民", "立法會議員"],
+                ("規管", "法例", "條例", "罰款", "牌照", "監管", "執法", "安全", "控煙", "交通", "regulation", "law", "bill", "license", "safety", "transport"),
+            ),
+            (
+                "resources_environment",
+                "土地資源、基建發展與環境可持續焦點",
+                "Land Supply, Infrastructure & Sustainability Focus",
+                ["發展局", "環境及生態局", "環保團體", "建造及物業業界", "受影響社區居民"],
+                ("環保", "減廢", "碳", "能源", "氣候", "垃圾", "回收", "土地", "北部都會區", "基建", "climate", "energy", "waste", "land", "green", "environment"),
+            ),
+            (
+                "tech_new_economy",
+                "創科監管、人工智能與數碼經濟焦點",
+                "AI Governance, Digital Economy & Innovation Focus",
+                ["創新科技及工業局", "科技企業及初創", "傳統受影響從業員", "私隱專員公署", "數碼服務用戶"],
+                ("科技", "創科", "數碼", "人工智能", "網約", "平台", "網絡", "數據", "私隱", "tech", "digital", "cyber", "data", "platform", "innovation"),
+            ),
+            (
+                "social_consensus",
+                "教育、文化保育與社會價值共識焦點",
+                "Education, Culture & Social Consensus Focus",
+                ["教育局", "文化體育及旅遊局", "學界及家長", "青年及社區組織", "公眾人士"],
+                ("教育", "學校", "大學", "學生", "青年", "文化", "體育", "社區", "保育", "education", "school", "university", "youth", "culture", "community"),
+            ),
+        ]
+
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for art in articles:
+            blob = f"{art.get('title', '')} {art.get('summary', '')}".lower()
+            matched_arch = "regulation_freedom"
+            best_hits = 0
+            for arch_id, _zh, _en, _st, kws in archetype_rules:
+                hits = sum(1 for kw in kws if kw in blob)
+                if hits > best_hits:
+                    best_hits = hits
+                    matched_arch = arch_id
+            buckets.setdefault(matched_arch, []).append(art)
+
+        live_clusters: list[dict[str, Any]] = []
+        for arch_id, label_zh, label_en, stakeholders, _kws in archetype_rules:
+            group = buckets.get(arch_id)
+            if not group:
+                continue
+            lead_zh = next((a for a in group if str(a.get("language", "")).startswith("zh")), group[0])
+            lead_en = next((a for a in group if str(a.get("language", "")).startswith("en")), group[0])
+            zh_headline = str(lead_zh.get("title", "")).strip()[:120]
+            en_headline = str(lead_en.get("title", "")).strip()[:120]
+            source_names = sorted({str(a.get("source_name", "HK Media")) for a in group[:5]})
+            summary_parts = [
+                f"綜合 {', '.join(source_names[:3])} 等 {len(group)} 篇最新報道：{zh_headline}。"
+            ]
+            for extra in group[1:3]:
+                t = str(extra.get("title", "")).strip()
+                if t and t != zh_headline:
+                    summary_parts.append(f"相關動態：{t[:90]}。")
+            live_clusters.append(
+                {
+                    "title_zh": f"【{label_zh}】{zh_headline}"[:280],
+                    "title_en": f"[{label_en}] {en_headline}"[:280],
+                    "tension_archetype": arch_id,
+                    "policy_summary": " ".join(summary_parts)[:600],
+                    "stakeholders": stakeholders,
+                    "source_article_ids": [
+                        int(a["id"]) for a in group[:8] if a.get("id") is not None
+                    ],
+                    "score": min(96, 76 + len(group) * 2),
+                }
+            )
+        if live_clusters:
+            return {"as_of_date": _today_str(as_of_date), "clusters": live_clusters}
 
     return {
         "as_of_date": _today_str(as_of_date),
@@ -935,7 +1030,7 @@ def get_mock_clusters(articles: list[dict[str, Any]], as_of_date: str) -> dict[s
                 "tension_archetype": "regulation_freedom",
                 "policy_summary": "圍繞《香港氣候行動藍圖2050》商業樓宇減電 30%–40% 目標，權衡強制溫控立法與商業營運彈性、數據中心豁免及第610章法定執法邊界。",
                 "stakeholders": ["環境及生態局", "機電工程署", "甲級商廈及商場業主", "中小零售商戶", "環保團體"],
-                "source_article_ids": slice_a,
+                "source_article_ids": [],
                 "score": 92,
             },
             {
@@ -944,7 +1039,7 @@ def get_mock_clusters(articles: list[dict[str, Any]], as_of_date: str) -> dict[s
                 "tension_archetype": "economy_industry",
                 "policy_summary": "評估智慧調度資本資助與非繁忙時段貨車隧道費回贈之三年現金流、小型自僱貨車司機代表性及防範空車套利機制。",
                 "stakeholders": ["運輸及物流局", "大型第三方物流企業", "中小型貨運自僱司機", "貨倉營運商", "葵青區居民"],
-                "source_article_ids": slice_b,
+                "source_article_ids": [],
                 "score": 90,
             },
             {
@@ -953,7 +1048,7 @@ def get_mock_clusters(articles: list[dict[str, Any]], as_of_date: str) -> dict[s
                 "tension_archetype": "welfare_distribution",
                 "policy_summary": "檢視院舍與社區照顧券雙重輪候重疊口徑、中重度缺損長者對全日護理的剛性需要，以及新界地區照護人手供應瓶頸。",
                 "stakeholders": ["勞工及福利局", "社會福利署", "體弱長者及照顧者", "安老服務機構", "立法會福利事務委員會"],
-                "source_article_ids": slice_c,
+                "source_article_ids": [],
                 "score": 89,
             },
             {
@@ -962,7 +1057,7 @@ def get_mock_clusters(articles: list[dict[str, Any]], as_of_date: str) -> dict[s
                 "tension_archetype": "tech_new_economy",
                 "policy_summary": "分析自願先導計劃抽樣偏差、非母語英語作文高誤判率、跨境數據私隱合規及法團校董會法定紀律權限。",
                 "stakeholders": ["教育局", "法團校董會", "中學校長及教師工會", "家長與學生", "個人資料私隱專員公署"],
-                "source_article_ids": slice_d,
+                "source_article_ids": [],
                 "score": 88,
             },
         ],
@@ -974,13 +1069,14 @@ def get_mock_blueprint(
     en_topic: dict[str, Any],
     difficulty_mode: str,
     as_of_date: str,
+    variant: int = 0,
 ) -> dict[str, Any]:
-    """Build a deterministic mock blueprint selecting Variant 0 or Variant 1 based on seed topics."""
-    hint = f"{cn_topic.get('title_zh', '')} {cn_topic.get('tension_archetype', '')} {en_topic.get('title_en', '')}"
-    variant = _detect_variant(topic_hint=hint, variant=0)
+    """Build a deterministic mock blueprint selecting Variant 0 or Variant 1."""
+    cn_hint = f"{cn_topic.get('title_zh', '')} {cn_topic.get('tension_archetype', '')}"
+    resolved_variant = _detect_variant(topic_hint=cn_hint, variant=variant)
     date_str = _today_str(as_of_date)
 
-    if variant == 1:
+    if resolved_variant == 1:
         return {
             "difficulty_mode": difficulty_mode,
             "as_of_date": date_str,

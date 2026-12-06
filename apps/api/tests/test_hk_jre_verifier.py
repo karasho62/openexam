@@ -314,12 +314,17 @@ class TestDeterministicEssayMetrics:
 
 class TestPromptsFixturesAndPackContract:
     def test_mock_pipeline_helpers_match_schemas(self) -> None:
+        empty_clusters = get_mock_clusters([], as_of_date="2026-12-06")
+        assert len(empty_clusters["clusters"]) == 4
+
         articles = [
             {"id": 101, "title": "GovHK Climate Target Update", "summary": "Commercial cooling policy"},
             {"id": 102, "title": "Smart Logistics Port Plan", "summary": "Off-peak freight corridors"},
         ]
         clusters = get_mock_clusters(articles, as_of_date="2026-12-06")
-        assert len(clusters["clusters"]) >= 4
+        assert len(clusters["clusters"]) >= 2
+        linked = {aid for c in clusters["clusters"] for aid in c["source_article_ids"]}
+        assert {101, 102}.issubset(linked)
 
         blueprint = get_mock_blueprint(
             cn_topic=clusters["clusters"][0],

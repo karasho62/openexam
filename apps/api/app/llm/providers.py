@@ -327,17 +327,15 @@ class MockProvider(BaseLLMProvider):
                 ctx.setdefault("as_of_date", "")
             elif request.stage == "paper_draft":
                 bp = ctx.get("blueprint")
-                if isinstance(bp, dict) and "variant" in bp and "variant" not in ctx:
+                if isinstance(bp, dict) and "variant" in bp:
                     ctx["variant"] = bp["variant"]
-                if "topic_hint" not in ctx:
+                elif "topic_hint" not in ctx:
                     cn_t = ctx.get("cn_topic") if isinstance(ctx.get("cn_topic"), dict) else {}
-                    en_t = ctx.get("en_topic") if isinstance(ctx.get("en_topic"), dict) else {}
                     hint = " ".join(
                         str(v)
                         for v in (
                             cn_t.get("title_zh", ""),
                             cn_t.get("tension_archetype", ""),
-                            en_t.get("title_en", ""),
                         )
                         if v
                     ).strip()
