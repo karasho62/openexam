@@ -16,10 +16,10 @@ setup:
 	cd apps/web && npm install
 
 dev-api:
-	cd apps/api && uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+	cd apps/api && uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 dev-web:
-	cd apps/web && npm run dev
+	cd apps/web && npx next dev -H 127.0.0.1 -p 3000
 
 test-api:
 	cd apps/api && uv run pytest -v
