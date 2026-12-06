@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-paper: #FAF9F5;
+  --color-paper-muted: #F3F1EA;
+  --color-surface: #FFFFFF;
+  --color-hairline: #E6E3DA;
+  --color-hairline-strong: #D5D0C3;
+  --color-navy: #0F2942;
+  --color-navy-hover: #163B5E;
+  --color-navy-soft: #EAF0F6;
+  --color-jade: #166534;
+  --color-jade-teal: #0D9488;
+  --color-jade-soft: #ECFDF5;
+  --color-amber: #B45309;
+  --color-amber-soft: #FFFBEB;
+  --color-crimson: #B91C1C;
+  --color-crimson-soft: #FEF2F2;
+  --color-ink: #1C232B;
+  --color-ink-muted: #525B65;
+  --color-ink-subtle: #78808A;
+
+  --font-sans: "Inter", "PingFang TC", "Noto Sans TC", "Hiragino Sans CNS", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+  --font-serif: "Georgia", "Noto Serif TC", "Songti TC", "PMingLiU", "Times New Roman", serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    background-color: #FAF9F5;
+    color: #1C232B;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: #FAF9F5;
+    color: #1C232B;
+    min-height: 100vh;
+  }
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Refined archival scrollbars for split-pane simulator */
+.archival-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.archival-scroll::-webkit-scrollbar-track {
+  background: #F3F1EA;
+}
+
+.archival-scroll::-webkit-scrollbar-thumb {
+  background: #D5D0C3;
+  border-radius: 9999px;
+}
+
+.archival-scroll::-webkit-scrollbar-thumb:hover {
+  background: #B8B2A3;
+}

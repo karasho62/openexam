@@ -1,0 +1,135 @@
+"""Authentication and user profile router (HttpOnly cookie JWT + Guest-First)."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.dependencies import get_optional_user
+from app.auth.quota import get_user_quota_status
+from app.auth.security import (
+    clear_auth_cookies,
+    hash_password,
+    set_auth_cookies,
+    verify_password,
+)
+from app.config import get_settings
+from app.db.base import get_db
+from app.db.models import User
+from app.routers.serializers import serialize_user
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _validate_email(value: str) -> str:
+    cleaned = value.strip().lower()
+    if not _EMAIL_RE.match(cleaned) or len(cleaned) > 255:
+        raise ValueError("Invalid email address format.")
+    return cleaned
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+    display_name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, value: str) -> str:
+        return _validate_email(value)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=255)
+    password: str = Field(min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, value: str) -> str:
+        return _validate_email(value)
+
+
+@router.post("/register", status_code=status.HTTP_201_CREATED)
+async def register(
+    payload: RegisterRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    settings = get_settings()
+    email = payload.email.strip().lower()
+
+    existing = (
+        await db.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+
+    user = User(
+        email=email,
+        password_hash=hash_password(payload.password),
+        display_name=payload.display_name.strip(),
+        role="user",
+        daily_grade_quota=settings.default_user_daily_grade_quota,
+        daily_gen_quota=settings.default_user_daily_gen_quota,
+        is_active=True,
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+
+    set_auth_cookies(response, user_id=user.id, role=user.role, settings=settings)
+    return {"user": serialize_user(user)}
+
+
+@router.post("/login")
+async def login(
+    payload: LoginRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    settings = get_settings()
+    email = payload.email.strip().lower()
+
+    user = (
+        await db.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if user is None or not user.is_active or not verify_password(user.password_hash, payload.password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
+
+    set_auth_cookies(response, user_id=user.id, role=user.role, settings=settings)
+    return {"user": serialize_user(user)}
+
+
+@router.post("/logout")
+async def logout(response: Response) -> dict[str, bool]:
+    settings = get_settings()
+    clear_auth_cookies(response, settings=settings)
+    return {"ok": True}
+
+
+@router.get("/me")
+async def get_me(
+    user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    if user is None:
+        return {"authenticated": False, "user": None, "quota": None}
+    quota = await get_user_quota_status(db, user)
+    return {
+        "authenticated": True,
+        "user": serialize_user(user),
+        "quota": quota,
+    }

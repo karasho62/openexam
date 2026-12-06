@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8" />
+  <title>{{ paper_code }} — 聯合招聘考試模擬試卷 | OpenExam</title>
+  <style>
+    @page {
+      size: A4 portrait;
+      margin: 18mm 16mm 18mm 16mm;
+      @top-left {
+        content: "OPENEXAM · HONG KONG JRE MOCK PAPER";
+        font-family: "PingFang HK", "Noto Sans CJK TC", -apple-system, BlinkMacSystemFont, sans-serif;
+        font-size: 7.5pt;
+        color: #64748b;
+        letter-spacing: 0.06em;
+      }
+      @top-right {
+        content: "{{ paper_code }}";
+        font-family: "SF Mono", "Menlo", monospace;
+        font-size: 7.5pt;
+        font-weight: 600;
+        color: #334155;
+      }
+      @bottom-center {
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: "PingFang HK", "Noto Sans CJK TC", sans-serif;
+        font-size: 8pt;
+        color: #64748b;
+      }
+    }
+
+    @page :first {
+      margin: 0;
+      @top-left { content: none; }
+      @top-right { content: none; }
+      @bottom-center { content: none; }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      color: #0f172a;
+      font-family: "PingFang HK", "PingFang TC", "Noto Sans CJK TC", "Microsoft JhengHei", "Hiragino Sans CNS", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 10pt;
+      line-height: 1.62;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    /* ===== COVER PAGE ===== */
+    .cover-page {
+      position: relative;
+      width: 210mm;
+      height: 297mm;
+      padding: 24mm 20mm 22mm 20mm;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+      page-break-after: always;
+      background: #ffffff;
+    }
+
+    .cover-accent-svg {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 110mm;
+      height: 110mm;
+      z-index: 0;
+    }
+
+    .cover-top-meta {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      justify-content: flex-end;
+      font-family: "SF Mono", "Menlo", monospace;
+      font-size: 9pt;
+      color: #334155;
+      letter-spacing: 0.08em;
+    }
+
+    .cover-code-pill {
+      border: 1.5px solid #1e293b;
+      padding: 4px 12px;
+      font-weight: 700;
+      background: #f8fafc;
+    }
+
+    .cover-hero {
+      position: relative;
+      z-index: 1;
+      text-align: center;
+      margin-top: 14mm;
+    }
+
+    .cover-zh-super {
+      font-family: "Songti TC", "Noto Serif CJK TC", "PingFang HK", serif;
+      font-size: 26pt;
+      font-weight: 700;
+      letter-spacing: 0.24em;
+      color: #0f172a;
+      margin: 0;
+    }
+
+    .cover-en-super {
+      font-size: 13pt;
+      font-weight: 700;
+      letter-spacing: 0.22em;
+      color: #334155;
+      margin: 6px 0 14px 0;
+    }
+
+    .cover-divider {
+      width: 48mm;
+      height: 2.5px;
+      background: #0f172a;
+      margin: 0 auto 14px auto;
+    }
+
+    .cover-subtitle {
+      font-size: 16pt;
+      font-weight: 700;
+      letter-spacing: 0.16em;
+      color: #1e293b;
+      margin: 0 0 10px 0;
+    }
+
+    .cover-variant-badge {
+      display: inline-block;
+      border: 1.5px solid #0f172a;
+      background: #0f172a;
+      color: #ffffff;
+      font-size: 11pt;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      padding: 5px 18px;
+      margin: 6px 0 12px 0;
+    }
+
+    .cover-spec-row {
+      margin-top: 8px;
+      font-size: 10.5pt;
+      font-weight: 600;
+      color: #334155;
+      letter-spacing: 0.06em;
+    }
+
+    .cover-instructions {
+      position: relative;
+      z-index: 1;
+      border-top: 1.5px solid #0f172a;
+      border-bottom: 1.5px solid #0f172a;
+      padding: 14px 18px;
+      margin: 14mm 0 10mm 0;
+      background: #f8fafc;
+    }
+
+    .cover-instructions h2 {
+      margin: 0 0 8px 0;
+      font-size: 11pt;
+      letter-spacing: 0.1em;
+      color: #0f172a;
+    }
+
+    .cover-instructions ol {
+      margin: 0;
+      padding-left: 20px;
+      font-size: 9.5pt;
+      line-height: 1.7;
+      color: #1e293b;
+    }
+
+    .cover-instructions li {
+      margin-bottom: 5px;
+    }
+
+    .cover-footer {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+    }
+
+    .cover-provenance {
+      font-size: 8.5pt;
+      color: #475569;
+      line-height: 1.5;
+    }
+
+    .cover-warning-box {
+      border: 2px solid #0f172a;
+      padding: 10px 18px;
+      text-align: center;
+      font-size: 10.5pt;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: #0f172a;
+      background: #ffffff;
+    }
+
+    /* ===== SECTION HEADINGS & CALLOUTS ===== */
+    .section-break {
+      page-break-before: always;
+    }
+
+    .q-header {
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 8px;
+      margin-bottom: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+    }
+
+    .q-header-label {
+      font-size: 13pt;
+      font-weight: 700;
+      color: #0f172a;
+    }
+
+    .q-header-meta {
+      font-size: 8.5pt;
+      color: #475569;
+    }
+
+    .q-title {
+      font-size: 12.5pt;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 12px 0;
+      line-height: 1.45;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 7.5pt;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 3px;
+      letter-spacing: 0.04em;
+      vertical-align: middle;
+    }
+
+    .badge-real {
+      background: #dcfce7;
+      color: #166534;
+      border: 1px solid #86efac;
+    }
+
+    .badge-fictional {
+      background: #fef3c7;
+      color: #92400e;
+      border: 1px solid #fcd34d;
+    }
+
+    .badge-archetype {
+      background: #e2e8f0;
+      color: #1e293b;
+      border: 1px solid #cbd5e1;
+    }
+
+    .badge-verified {
+      background: #dbeafe;
+      color: #1e40af;
+      border: 1px solid #93c5fd;
+    }
+
+    .box {
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      background: #ffffff;
+    }
+
+    .box-context {
+      background: #f8fafc;
+      border-left: 3.5px solid #1e3a5f;
+    }
+
+    .box-disclaimer {
+      background: #fffbeb;
+      border: 1px solid #f59e0b;
+      border-left: 4px solid #d97706;
+      color: #78350f;
+      font-size: 9.2pt;
+      font-weight: 600;
+    }
+
+    .box-scope {
+      background: #f1f5f9;
+      border-left: 3.5px solid #475569;
+      font-size: 9.4pt;
+    }
+
+    .box-task {
+      border: 1.5px solid #0f172a;
+      background: #ffffff;
+      padding: 12px 15px;
+    }
+
+    .box-scaffold {
+      background: #f0f9ff;
+      border: 1px solid #7dd3fc;
+      border-left: 4px solid #0284c7;
+      font-size: 9pt;
+    }
+
+    .box-title {
+      font-size: 9.5pt;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 0 0 6px 0;
+    }
+
+    .sources-list {
+      margin: 6px 0 0 0;
+      padding-left: 16px;
+      font-size: 8.3pt;
+      color: #475569;
+    }
+
+    /* ===== TABLES ===== */
+    .table-wrap {
+      margin: 12px 0;
+      break-inside: avoid;
+    }
+
+    .table-caption {
+      font-size: 9.3pt;
+      font-weight: 700;
+      color: #0f172a;
+      margin-bottom: 5px;
+    }
+
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 8.6pt;
+    }
+
+    table.data-table thead {
+      display: table-header-group;
+    }
+
+    table.data-table tr {
+      break-inside: avoid;
+    }
+
+    table.data-table th {
+      background: #1e293b;
+      color: #ffffff;
+      font-weight: 600;
+      text-align: left;
+      padding: 6px 7px;
+      border: 1px solid #334155;
+    }
+
+    table.data-table td {
+      padding: 5.5px 7px;
+      border: 1px solid #cbd5e1;
+      vertical-align: top;
+    }
+
+    table.data-table tbody tr:nth-child(even) {
+      background: #f8fafc;
+    }
+
+    table.data-table tbody tr.total-row {
+      background: #e2e8f0;
+      font-weight: 700;
+    }
+
+    .table-unit-note {
+      font-size: 8pt;
+      color: #475569;
+      margin-top: 4px;
+    }
+
+    /* ===== ENGLISH DATA FILES ===== */
+    .data-file-card {
+      border: 1px solid #94a3b8;
+      border-radius: 4px;
+      padding: 10px 13px;
+      margin-bottom: 12px;
+      background: #ffffff;
+    }
+
+    .data-file-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 5px;
+      margin-bottom: 7px;
+      gap: 8px;
+    }
+
+    .data-file-title {
+      font-size: 9.8pt;
+      font-weight: 700;
+      color: #0f172a;
+    }
+
+    .data-file-card p {
+      margin: 0 0 7px 0;
+      font-size: 9.5pt;
+    }
+
+    .subtask-list {
+      margin: 6px 0 0 0;
+      padding-left: 0;
+      list-style: none;
+    }
+
+    .subtask-list li {
+      margin-bottom: 7px;
+      padding-left: 4px;
+    }
+
+    /* ===== CHINESE 300-CHAR ANSWER GRID (20 cols x 15 rows = 300 cells) ===== */
+    .grid-sheet-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      border-bottom: 1.5px solid #334155;
+      padding-bottom: 5px;
+      margin-bottom: 10px;
+      font-size: 9pt;
+      color: #334155;
+    }
+
+    .cn-grid-wrapper {
+      width: 100%;
+    }
+
+    .grid-row-block {
+      display: flex;
+      align-items: center;
+      margin-bottom: 2.2mm;
+    }
+
+    .grid-row-cells {
+      display: grid;
+      grid-template-columns: repeat(20, 1fr);
+      width: 100%;
+      border-top: 0.7pt solid #94a3b8;
+      border-left: 0.7pt solid #94a3b8;
+    }
+
+    .grid-cell {
+      height: 8.4mm;
+      border-right: 0.7pt solid #94a3b8;
+      border-bottom: 0.7pt solid #94a3b8;
+    }
+
+    .grid-row-counter {
+      width: 24px;
+      text-align: right;
+      font-size: 7pt;
+      color: #94a3b8;
+      padding-left: 4px;
+      font-family: "SF Mono", "Menlo", monospace;
+    }
+
+    /* ===== ENGLISH LINED ANSWER SHEET ===== */
+    .en-lined-sheet {
+      margin-top: 6px;
+    }
+
+    .ruled-line {
+      height: 8.6mm;
+      border-bottom: 0.75pt solid #cbd5e1;
+    }
+
+    /* ===== ANSWER KEY SECTION ===== */
+    .ak-banner {
+      background: #0f172a;
+      color: #ffffff;
+      padding: 12px 16px;
+      border-radius: 4px;
+      margin-bottom: 14px;
+    }
+
+    .ak-banner h2 {
+      margin: 0 0 4px 0;
+      font-size: 13pt;
+      letter-spacing: 0.08em;
+    }
+
+    .ak-banner p {
+      margin: 0;
+      font-size: 8.8pt;
+      color: #cbd5e1;
+    }
+
+    .verification-summary {
+      background: #eff6ff;
+      border: 1px solid #93c5fd;
+      border-left: 4px solid #2563eb;
+      padding: 9px 13px;
+      margin-bottom: 14px;
+      font-size: 9pt;
+    }
+
+    .ak-subhead {
+      font-size: 11pt;
+      font-weight: 700;
+      color: #0f172a;
+      border-left: 3.5px solid #0f172a;
+      padding-left: 8px;
+      margin: 14px 0 8px 0;
+    }
+
+    .model-essay p {
+      margin: 0 0 8px 0;
+      text-align: justify;
+    }
+
+    .trap-card {
+      border: 1px solid #cbd5e1;
+      border-left: 3.5px solid #b45309;
+      background: #fffbeb;
+      padding: 8px 12px;
+      margin-bottom: 8px;
+      font-size: 9pt;
+      break-inside: avoid;
+    }
+  </style>
+</head>
+<body>
+  <!-- ================= PAGE 1: OFFICIAL-STYLE COVER SHEET ================= -->
+  <section class="cover-page">
+    <svg class="cover-accent-svg" viewBox="0 0 110 110" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <polygon points="0,0 78,0 0,78" fill="#0f172a" />
+      <polygon points="84,0 94,0 0,94 0,84" fill="#334155" />
+      <polygon points="98,0 102,0 0,102 0,98" fill="#94a3b8" />
+    </svg>
+
+    <div class="cover-top-meta">
+      <span class="cover-code-pill">{{ paper_code }}</span>
+    </div>
+
+    <div class="cover-hero">
+      <p class="cover-zh-super">聯合招聘考試</p>
+      <p class="cover-en-super">JOINT RECRUITMENT EXAMINATION</p>
+      <div class="cover-divider"></div>
+      <p class="cover-subtitle">模擬試卷</p>
+      <div class="cover-variant-badge">
+        {% if include_answers %}試題卷（附答案及解析）{% else %}試題卷（僅含試題）{% endif %}
+      </div>
+      <div class="cover-spec-row">
+        2 題 · {{ (paper.duration_minutes // 60) }} 小時 ·
+        {% if paper.difficulty_mode == "realistic" %}實戰難度（Realistic）{% else %}框架導向（Foundation）{% endif %}
+      </div>
+    </div>
+
+    <div class="cover-instructions">
+      <h2>考生須知 / INSTRUCTIONS TO CANDIDATES</h2>
+      <ol>
+        {% for instr in paper.exam_instructions_zh %}
+        <li>{{ instr }}</li>
+        {% endfor %}
+        <li>建議時間分配：中文政策論述題及英文個案分析題各約 90 分鐘（含 15 分鐘審題、核對數據口徑及草擬大綱）。</li>
+        <li>All fictional datasets are explicitly labelled for practice purposes only and are separated from real Hong Kong policy context.</li>
+      </ol>
+    </div>
+
+    <div class="cover-footer">
+      <div class="cover-provenance">
+        <div><strong>OpenExam</strong> · HK JRE Exam Pack</div>
+        <div>資料時點 / As-of Date: {{ paper.chinese_question.as_of_date }}</div>
+        <div>
+          確定性核驗狀態：
+          {% if verification_report.get("passed") %}
+            已通過（{{ passed_check_count }}/{{ total_check_count }} 項數據及合規核驗）
+          {% else %}
+            待覆核（{{ passed_check_count }}/{{ total_check_count }}）
+          {% endif %}
+        </div>
+      </div>
+      <div class="cover-warning-box">
+        練習完成前 請勿查看答案
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= QUESTION 1: CHINESE POLICY QUESTION ================= -->
+  {% set cn = paper.chinese_question %}
+  <section class="section-break">
+    <div class="q-header">
+      <div class="q-header-label">第一題（中文政策論述題）</div>
+      <div class="q-header-meta">
+        <span class="badge badge-archetype">{{ cn.tension_archetype }}</span>
+        &nbsp;資料時點：{{ cn.as_of_date }}
+      </div>
+    </div>
+
+    <h1 class="q-title">{{ cn.title }}</h1>
+
+    <div class="box box-context">
+      <div class="box-title">真實政策背景 <span class="badge badge-real">REAL CONTEXT</span></div>
+      <div>{{ cn.real_policy_background }}</div>
+      {% if cn.real_sources %}
+      <ul class="sources-list">
+        {% for src in cn.real_sources %}
+        <li>{{ src.publisher }}：《{{ src.title }}》{% if src.published_date %}（{{ src.published_date }}）{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+
+    {% if cn.real_facts_table %}
+    {% set tbl = cn.real_facts_table %}
+    <div class="table-wrap">
+      <div class="table-caption">{{ tbl.title }} <span class="badge badge-real">REAL POLICY</span></div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            {% for col in tbl.columns %}
+            <th>{{ col }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in tbl.rows %}
+          <tr class="{% if tbl.total_row_index is not none and loop.index0 == tbl.total_row_index %}total-row{% endif %}">
+            {% for cell in row %}
+            <td>{{ cell }}</td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% if tbl.unit_note %}<div class="table-unit-note">{{ tbl.unit_note }}</div>{% endif %}
+    </div>
+    {% endif %}
+
+    {% if cn.fictional_disclaimer %}
+    <div class="box box-disclaimer">
+      ⚠ 虛構練習數據聲明：{{ cn.fictional_disclaimer }}
+    </div>
+    {% endif %}
+
+    {% for tbl in cn.fictional_tables %}
+    <div class="table-wrap">
+      <div class="table-caption">{{ tbl.title }} <span class="badge badge-fictional">虛構練習數據</span></div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            {% for col in tbl.columns %}
+            <th>{{ col }}</th>
+            {% endfor %}
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in tbl.rows %}
+          <tr class="{% if tbl.total_row_index is not none and loop.index0 == tbl.total_row_index %}total-row{% endif %}">
+            {% for cell in row %}
+            <td>{{ cell }}</td>
+            {% endfor %}
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% if tbl.unit_note %}<div class="table-unit-note">{{ tbl.unit_note }}</div>{% endif %}
+    </div>
+    {% endfor %}
+
+    <div class="box box-scope">
+      <div class="box-title">口徑提示（審題必讀）</div>
+      <div>{{ cn.scope_notes }}</div>
+    </div>
+
+    <div class="box box-task">
+      <div class="box-title">題目要求｜假設身分：{{ cn.role }}</div>
+      <p style="margin: 0 0 8px 0;">{{ cn.proposal_summary }}</p>
+      <ul class="subtask-list">
+        {% for task in cn.sub_tasks %}
+        <li>{{ task }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+
+    {% if cn.framework_scaffold %}
+    <div class="box box-scaffold">
+      <div class="box-title">作答框架提示（Foundation 模式專屬）</div>
+      <ol style="margin: 4px 0 6px 0; padding-left: 18px;">
+        {% for step in cn.framework_scaffold.five_layer_outline %}
+        <li>{{ step }}</li>
+        {% endfor %}
+      </ol>
+      <div><strong>社會共識提示：</strong>{{ cn.framework_scaffold.public_consensus_note }}</div>
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- ================= CHINESE 300-CHARACTER ANSWER GRID SHEET ================= -->
+  <section class="section-break">
+    <div class="grid-sheet-header">
+      <span><strong>第一題答題紙（300 字原稿紙）</strong> · Question 1 Chinese Answer Grid</span>
+      <span>每行 20 格 × 15 行 = 300 字／頁</span>
+    </div>
+    <div class="cn-grid-wrapper">
+      {% for r in range(15) %}
+      <div class="grid-row-block">
+        <div class="grid-row-cells">
+          {% for c in range(20) %}
+          <div class="grid-cell"></div>
+          {% endfor %}
+        </div>
+        <div class="grid-row-counter">
+          {% if (r + 1) % 5 == 0 %}{{ (r + 1) * 20 }}{% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- ================= QUESTION 2: ENGLISH CASE STUDY ================= -->
+  {% set en = paper.english_question %}
+  <section class="section-break">
+    <div class="q-header">
+      <div class="q-header-label">Question 2 (English Policy Case Study)</div>
+      <div class="q-header-meta">
+        <span class="badge badge-archetype">{{ en.tension_archetype }}</span>
+        &nbsp;As of {{ en.as_of_date }}
+      </div>
+    </div>
+
+    <h1 class="q-title">{{ en.title }}</h1>
+
+    <div class="box box-context">
+      <div class="box-title">Role &amp; Scenario</div>
+      <p style="margin: 0 0 6px 0;">{{ en.city_or_bureau_context }}</p>
+      <p style="margin: 0;">{{ en.scenario }}</p>
+    </div>
+
+    <div class="box box-task">
+      <div class="box-title">Your Task</div>
+      <div>{{ en.task }}</div>
+    </div>
+
+    {% for df in en.data_files %}
+    <div class="data-file-card">
+      <div class="data-file-header">
+        <div class="data-file-title">{{ df.file_label }}: {{ df.title }}</div>
+        {% if df.is_fictional %}
+          <span class="badge badge-fictional">FICTIONAL PRACTICE DATA</span>
+        {% else %}
+          <span class="badge badge-real">REAL CONTEXT</span>
+        {% endif %}
+      </div>
+      {% for para in df.content_paragraphs %}
+      <p>{{ para }}</p>
+      {% endfor %}
+      {% for tbl in df.tables %}
+      <div class="table-wrap">
+        <div class="table-caption">{{ tbl.title }}</div>
+        <table class="data-table">
+          <thead>
+            <tr>
+              {% for col in tbl.columns %}
+              <th>{{ col }}</th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in tbl.rows %}
+            <tr class="{% if tbl.total_row_index is not none and loop.index0 == tbl.total_row_index %}total-row{% endif %}">
+              {% for cell in row %}
+              <td>{{ cell }}</td>
+              {% endfor %}
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        {% if tbl.unit_note %}<div class="table-unit-note">{{ tbl.unit_note }}</div>{% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+
+    {% if en.framework_scaffold %}
+    <div class="box box-scaffold">
+      <div class="box-title">Writing Scaffold (Foundation Mode)</div>
+      <ol style="margin: 4px 0 6px 0; padding-left: 18px;">
+        {% for step in en.framework_scaffold.five_layer_outline %}
+        <li>{{ step }}</li>
+        {% endfor %}
+      </ol>
+      <div><strong>Public Consensus Note:</strong> {{ en.framework_scaffold.public_consensus_note }}</div>
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- ================= ENGLISH LINED ANSWER SHEET ================= -->
+  <section class="section-break">
+    <div class="grid-sheet-header">
+      <span><strong>Question 2 Answer Sheet (English Policy Submission)</strong></span>
+      <span>{{ paper_code }}</span>
+    </div>
+    <div class="en-lined-sheet">
+      {% for _ in range(26) %}
+      <div class="ruled-line"></div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- ================= CONDITIONAL ANSWER KEY & EXAMINER ANALYSIS ================= -->
+  {% if include_answers and answer_key %}
+  <section class="section-break">
+    <div class="ak-banner">
+      <h2>參考答案及評分解析 · MODEL ANSWERS &amp; EXAMINER ANALYSIS</h2>
+      <p>Non-Unique Stance Fairness applies: candidates are evaluated on analytical rigour, denominator accuracy, steelmanning, statutory feasibility, and civil-service prose.</p>
+    </div>
+
+    <div class="verification-summary">
+      <strong>Deterministic Verification Badge:</strong>
+      {% if verification_report.get("passed") %}
+        <span class="badge badge-verified">VERIFIED PASSED</span>
+      {% else %}
+        <span class="badge badge-fictional">NEEDS REVIEW</span>
+      {% endif %}
+      &nbsp;Passed {{ passed_check_count }} / {{ total_check_count }} automated checks
+      ({{ math_check_count }} AST arithmetic assertions &amp; table integrity checks).
+    </div>
+
+    {% set cn_key = answer_key.chinese_key %}
+    <div class="ak-subhead">第一題（中文政策論述題）參考範文與評分剖析</div>
+    <div class="box box-context">
+      <div><strong>建議立場：</strong>{{ cn_key.recommended_stance_summary }}</div>
+      <div style="margin-top: 5px; font-size: 9pt; color: #334155;"><strong>非單一立場公平說明：</strong>{{ cn_key.non_unique_stance_note }}</div>
+    </div>
+
+    <div class="model-essay">
+      {% for para in cn_key.model_essay_paragraphs %}
+      <p>{{ para }}</p>
+      {% endfor %}
+    </div>
+
+    <div class="box">
+      <div class="box-title">另一可行高分立場大綱（Alternative Band-A Stance）</div>
+      <ul style="margin: 4px 0 0 0; padding-left: 18px; font-size: 9.2pt;">
+        {% for item in cn_key.alternative_stance_outline %}
+        <li>{{ item }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+
+    {% for tr in cn_key.trap_resolutions %}
+    <div class="trap-card">
+      <strong>陷阱拆解 [{{ tr.trap_id }}]：</strong>{{ tr.resolution }}
+    </div>
+    {% endfor %}
+
+    {% for sec in cn_key.marking_analysis_sections %}
+    <div class="box">
+      <div class="box-title">{{ sec.heading }}</div>
+      <div style="font-size: 9.2pt;">{{ sec.content }}</div>
+    </div>
+    {% endfor %}
+
+    {% set en_key = answer_key.english_key %}
+    <div class="ak-subhead section-break">Question 2 (English Case Study) Model Submission &amp; Marking Guide</div>
+    <div class="box box-context">
+      <div><strong>Recommended Stance:</strong> {{ en_key.recommended_stance_summary }}</div>
+      <div style="margin-top: 5px; font-size: 9pt; color: #334155;"><strong>Non-Unique Stance Fairness:</strong> {{ en_key.non_unique_stance_note }}</div>
+    </div>
+
+    <div class="model-essay">
+      {% for para in en_key.model_essay_paragraphs %}
+      <p>{{ para }}</p>
+      {% endfor %}
+    </div>
+
+    <div class="box">
+      <div class="box-title">Alternative Band-A Stance Outline</div>
+      <ul style="margin: 4px 0 0 0; padding-left: 18px; font-size: 9.2pt;">
+        {% for item in en_key.alternative_stance_outline %}
+        <li>{{ item }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+
+    {% for tr in en_key.trap_resolutions %}
+    <div class="trap-card">
+      <strong>Trap Resolution [{{ tr.trap_id }}]:</strong> {{ tr.resolution }}
+    </div>
+    {% endfor %}
+
+    {% for sec in en_key.marking_analysis_sections %}
+    <div class="box">
+      <div class="box-title">{{ sec.heading }}</div>
+      <div style="font-size: 9.2pt;">{{ sec.content }}</div>
+    </div>
+    {% endfor %}
+  </section>
+  {% endif %}
+</body>
+</html>

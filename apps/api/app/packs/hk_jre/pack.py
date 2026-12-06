@@ -1,0 +1,157 @@
+"""HKJREPack implementation of the OpenExam ExamPack plugin protocol."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
+
+from app.packs.base import (
+    ExamPack,
+    PromptSpec,
+    SourceSeed,
+    TensionArchetype,
+    VerificationReport,
+)
+from app.packs.hk_jre.prompts import (
+    build_answer_key_prompt,
+    build_blueprint_prompt,
+    build_cluster_prompt,
+    build_grading_prompt,
+    build_paper_prompt,
+)
+from app.packs.hk_jre.sources import HK_JRE_DEFAULT_SOURCES
+from app.packs.hk_jre.taxonomy import HK_JRE_TAXONOMY
+from app.packs.hk_jre.verifier import compute_jre_essay_metrics, verify_jre_paper
+
+_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+
+
+class HKJREPack(ExamPack):
+    """Official Hong Kong Joint Recruitment Examination (JRE) ExamPack plugin."""
+
+    pack_id = "hk-jre"
+    name = "Hong Kong JRE (Joint Recruitment Examination)"
+    description = (
+        "Bilingual Hong Kong civil-service policy & multi-file case study exam pack featuring "
+        "17 verified HK RSS sources, 6 policy tension archetypes, deterministic AST arithmetic/table "
+        "verification, non-unique stance rubric grading, and official-style print PDFs."
+    )
+    version = "1.0.0"
+    languages = ["zh-HK", "en"]
+    modes = ["realistic", "foundation"]
+    default_duration_minutes = 180
+
+    def __init__(self) -> None:
+        self._jinja_env = Environment(
+            loader=FileSystemLoader(str(_TEMPLATES_DIR)),
+            autoescape=select_autoescape(enabled_extensions=("html", "xml")),
+        )
+
+    def get_default_sources(self) -> list[SourceSeed]:
+        return [src.model_copy() for src in HK_JRE_DEFAULT_SOURCES]
+
+    def get_taxonomy(self) -> list[TensionArchetype]:
+        return [item.model_copy() for item in HK_JRE_TAXONOMY]
+
+    def build_cluster_prompt(
+        self, articles: list[dict[str, Any]], as_of_date: str
+    ) -> PromptSpec:
+        return build_cluster_prompt(articles=articles, as_of_date=as_of_date)
+
+    def build_blueprint_prompt(
+        self,
+        cn_topic: dict[str, Any],
+        en_topic: dict[str, Any],
+        difficulty_mode: str,
+        as_of_date: str,
+    ) -> PromptSpec:
+        return build_blueprint_prompt(
+            cn_topic=cn_topic,
+            en_topic=en_topic,
+            difficulty_mode=difficulty_mode,
+            as_of_date=as_of_date,
+        )
+
+    def build_paper_prompt(
+        self,
+        blueprint: dict[str, Any],
+        difficulty_mode: str,
+        as_of_date: str,
+        repair_errors: list[str] | None = None,
+    ) -> PromptSpec:
+        return build_paper_prompt(
+            blueprint=blueprint,
+            difficulty_mode=difficulty_mode,
+            as_of_date=as_of_date,
+            repair_errors=repair_errors,
+        )
+
+    def verify_paper(
+        self, paper_json: dict[str, Any], difficulty_mode: str
+    ) -> VerificationReport:
+        return verify_jre_paper(paper_json=paper_json, difficulty_mode=difficulty_mode)
+
+    def build_answer_key_prompt(
+        self,
+        paper_json: dict[str, Any],
+        blueprint: dict[str, Any],
+        difficulty_mode: str,
+    ) -> PromptSpec:
+        return build_answer_key_prompt(
+            paper_json=paper_json,
+            blueprint=blueprint,
+            difficulty_mode=difficulty_mode,
+        )
+
+    def build_grading_prompt(
+        self,
+        paper_json: dict[str, Any],
+        answer_key_json: dict[str, Any],
+        question_key: str,
+        essay_text: str,
+        difficulty_mode: str,
+    ) -> PromptSpec:
+        metrics = self.compute_deterministic_essay_metrics(question_key, essay_text)
+        return build_grading_prompt(
+            paper_json=paper_json,
+            answer_key_json=answer_key_json,
+            question_key=question_key,
+            essay_text=essay_text,
+            difficulty_mode=difficulty_mode,
+            deterministic_metrics=metrics,
+        )
+
+    def compute_deterministic_essay_metrics(
+        self, question_key: str, essay_text: str
+    ) -> dict[str, Any]:
+        return compute_jre_essay_metrics(question_key=question_key, essay_text=essay_text)
+
+    def render_pdf_html(
+        self,
+        paper_code: str,
+        paper_json: dict[str, Any],
+        answer_key_json: dict[str, Any],
+        verification_report: dict[str, Any],
+        include_answers: bool = False,
+    ) -> str:
+        template = self._jinja_env.get_template("jre_paper.html")
+        checks = verification_report.get("checks", []) if isinstance(verification_report, dict) else []
+        total_check_count = len(checks)
+        passed_check_count = sum(1 for c in checks if isinstance(c, dict) and c.get("passed"))
+        math_check_count = sum(
+            1
+            for c in checks
+            if isinstance(c, dict) and c.get("category") in {"math", "table"} and c.get("passed")
+        )
+        return template.render(
+            paper_code=paper_code,
+            paper=paper_json,
+            answer_key=answer_key_json if include_answers else None,
+            verification_report=verification_report or {},
+            include_answers=include_answers,
+            total_check_count=total_check_count,
+            passed_check_count=passed_check_count,
+            math_check_count=math_check_count,
+        )
