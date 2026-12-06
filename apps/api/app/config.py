@@ -68,7 +68,9 @@ class Settings(BaseSettings):
     chromium_executable_path: str = ""
 
     # Crawler hygiene
-    crawler_user_agent: str = "OpenExamBot/0.1 (+https://github.com/openexam; polite-rss-reader)"
+    crawler_user_agent: str = (
+        "OpenExamBot/0.1 (+https://github.com/karasho62/openexam; polite-rss-reader)"
+    )
     crawler_timeout_seconds: float = 12.0
     crawler_max_articles_per_source: int = 20
     crawler_fetch_fulltext: bool = True
