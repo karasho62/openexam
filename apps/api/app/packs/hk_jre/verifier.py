@@ -12,7 +12,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from app.packs.base import VerificationCheck, VerificationReport
-from app.packs.hk_jre.schemas import JREPaperPayload, StructuredTable
+from app.packs.hk_jre.schemas import (
+    JREAnswerKeyPayload,
+    JREPaperPayload,
+    StructuredTable,
+)
 from app.packs.hk_jre.taxonomy import CANTONESE_COLLOQUIALISMS, COMMON_SIMPLIFIED_CHARS
 
 _BINARY_OPS: dict[type[ast.operator], Callable[[float, float], float]] = {
@@ -28,6 +32,10 @@ _UNARY_OPS: dict[type[ast.unaryop], Callable[[float], float]] = {
 }
 
 _ALLOWED_FUNCS: frozenset[str] = frozenset({"min", "max", "abs", "round"})
+_MAX_EXPR_LEN = 512
+_MAX_AST_NODES = 128
+_MAX_AST_DEPTH = 32
+_MAX_ROUND_NDIGITS = 12
 
 _NUMERIC_CELL_RE = re.compile(
     r"^\s*"
@@ -65,75 +73,119 @@ _EN_ABBREV_RE = re.compile(
 )
 
 
-def _eval_ast_node(node: ast.AST) -> float:
+def _check_finite(val: float) -> float:
+    if not math.isfinite(val):
+        raise ValueError("Arithmetic result is not finite")
+    return val
+
+
+def _eval_ast_node(node: ast.AST, depth: int = 0) -> float:
+    if depth > _MAX_AST_DEPTH:
+        raise ValueError(f"Arithmetic expression exceeds max recursion depth ({_MAX_AST_DEPTH})")
+
     if isinstance(node, ast.Expression):
-        return _eval_ast_node(node.body)
+        return _eval_ast_node(node.body, depth + 1)
 
     if isinstance(node, ast.Constant):
         # Reject bool (subclass of int in Python), strings, bytes, None, complex
         if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
             raise ValueError(f"Unsupported literal type: {type(node.value).__name__}")
-        val = float(node.value)
-        if not math.isfinite(val):
-            raise ValueError("Non-finite numeric literal")
-        return val
+        try:
+            val = float(node.value)
+        except OverflowError as exc:
+            raise ValueError("Numeric literal overflow") from exc
+        return _check_finite(val)
 
     if isinstance(node, ast.UnaryOp):
         op_fn = _UNARY_OPS.get(type(node.op))
         if op_fn is None:
             raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
-        return op_fn(_eval_ast_node(node.operand))
+        return _check_finite(op_fn(_eval_ast_node(node.operand, depth + 1)))
 
     if isinstance(node, ast.BinOp):
         op_fn = _BINARY_OPS.get(type(node.op))
         if op_fn is None:
             raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
-        lhs = _eval_ast_node(node.left)
-        rhs = _eval_ast_node(node.right)
+        lhs = _eval_ast_node(node.left, depth + 1)
+        rhs = _eval_ast_node(node.right, depth + 1)
         if isinstance(node.op, ast.Div) and rhs == 0.0:
             raise ValueError("Division by zero in arithmetic expression")
-        result = op_fn(lhs, rhs)
-        if not math.isfinite(result):
-            raise ValueError("Arithmetic result is not finite")
-        return result
+        try:
+            result = op_fn(lhs, rhs)
+        except (OverflowError, ZeroDivisionError) as exc:
+            raise ValueError(f"Arithmetic error: {exc}") from exc
+        return _check_finite(result)
 
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name) or node.func.id not in _ALLOWED_FUNCS:
             raise ValueError("Only whitelisted functions (min, max, abs, round) are permitted")
         if node.keywords:
             raise ValueError("Keyword arguments are not permitted in arithmetic expressions")
-        args = [_eval_ast_node(arg) for arg in node.args]
+        args = [_eval_ast_node(arg, depth + 1) for arg in node.args]
         func_name = node.func.id
         if func_name == "abs":
             if len(args) != 1:
                 raise ValueError("abs() expects exactly 1 argument")
-            return abs(args[0])
+            return _check_finite(abs(args[0]))
         if func_name == "round":
             if len(args) == 1:
-                return float(round(args[0]))
+                try:
+                    return _check_finite(float(round(args[0])))
+                except OverflowError as exc:
+                    raise ValueError(f"round() overflow: {exc}") from exc
             if len(args) == 2:
                 ndigits = args[1]
-                if not ndigits.is_integer():
-                    raise ValueError("round() second argument must be an integer")
-                return float(round(args[0], int(ndigits)))
+                if not ndigits.is_integer() or abs(ndigits) > _MAX_ROUND_NDIGITS:
+                    raise ValueError(
+                        f"round() second argument must be an integer within ±{_MAX_ROUND_NDIGITS}"
+                    )
+                try:
+                    return _check_finite(float(round(args[0], int(ndigits))))
+                except OverflowError as exc:
+                    raise ValueError(f"round() overflow: {exc}") from exc
             raise ValueError("round() expects 1 or 2 arguments")
         if func_name in {"min", "max"}:
             if not args:
                 raise ValueError(f"{func_name}() requires at least 1 argument")
-            return float(min(args) if func_name == "min" else max(args))
+            return _check_finite(float(min(args) if func_name == "min" else max(args)))
 
     raise ValueError(f"Forbidden AST construct: {type(node).__name__}")
+
+
+def _check_paren_nesting(expr: str) -> None:
+    depth = 0
+    for ch in expr:
+        if ch == "(":
+            depth += 1
+            if depth > _MAX_AST_DEPTH:
+                raise ValueError(
+                    f"Arithmetic expression exceeds max nesting depth ({_MAX_AST_DEPTH})"
+                )
+        elif ch == ")":
+            depth = max(0, depth - 1)
 
 
 def safe_eval_arithmetic(expr: str) -> float:
     """Safely evaluate a pure arithmetic expression using Python's AST (never eval())."""
     if not isinstance(expr, str) or not expr.strip():
         raise ValueError("Arithmetic expression must be a non-empty string")
+    cleaned = expr.strip()
+    if len(cleaned) > _MAX_EXPR_LEN:
+        raise ValueError(f"Arithmetic expression exceeds maximum length ({_MAX_EXPR_LEN} chars)")
+    _check_paren_nesting(cleaned)
     try:
-        tree = ast.parse(expr.strip(), mode="eval")
-    except SyntaxError as exc:
+        tree = ast.parse(cleaned, mode="eval")
+    except (SyntaxError, RecursionError, MemoryError) as exc:
         raise ValueError(f"Invalid arithmetic syntax: {exc}") from exc
-    return _eval_ast_node(tree)
+
+    node_count = sum(1 for _ in ast.walk(tree))
+    if node_count > _MAX_AST_NODES:
+        raise ValueError(f"Arithmetic expression exceeds maximum AST node count ({_MAX_AST_NODES})")
+
+    try:
+        return _eval_ast_node(tree, depth=0)
+    except (OverflowError, RecursionError, ZeroDivisionError) as exc:
+        raise ValueError(f"Arithmetic evaluation failed: {exc}") from exc
 
 
 def parse_numeric_cell(value: str | int | float) -> float | None:
@@ -263,7 +315,7 @@ def _verify_table(
                 if parse_failed:
                     continue
 
-                tolerance = max(0.5, 0.005 * max(abs(computed_sum), abs(reported)))
+                tolerance = max(1e-6, 0.005 * max(abs(computed_sum), abs(reported)))
                 diff = abs(computed_sum - reported)
                 passed = diff <= tolerance
                 col_name = table.columns[col_idx]
@@ -296,7 +348,10 @@ def _verify_table(
             den_col = int(rule["denominator_col"])
             target_col = int(rule["target_col"])
             scale = float(rule.get("scale", 100.0))
-            tol = float(rule.get("tolerance", 0.25))
+            raw_tol = float(rule.get("tolerance", 0.25))
+            if not math.isfinite(scale) or not math.isfinite(raw_tol):
+                raise ValueError("ratio_checks scale and tolerance must be finite")
+            tol = max(0.0, min(1.0, raw_tol))
         except (KeyError, TypeError, ValueError) as exc:
             msg = f"Table '{table.table_id}' ratio_checks[{r_rule_idx}] malformed: {exc}"
             checks.append(VerificationCheck(check_id=check_id, category="table", passed=False, message=msg))
@@ -464,17 +519,28 @@ def verify_jre_paper(paper_json: dict[str, Any], difficulty_mode: str) -> Verifi
                 errors.append(msg)
 
     # 3. Chinese Compliance & Language Checks
-    cn_combined_text = "\n".join(
-        [
-            cn.title,
-            cn.real_policy_background,
-            cn.fictional_disclaimer,
-            cn.scope_notes,
-            cn.role,
-            cn.proposal_summary,
-            *cn.sub_tasks,
-        ]
-    )
+    cn_text_parts: list[str] = [
+        cn.title,
+        cn.real_policy_background,
+        cn.fictional_disclaimer,
+        cn.scope_notes,
+        cn.role,
+        cn.proposal_summary,
+        *cn.sub_tasks,
+    ]
+    cn_tables: list[StructuredTable] = []
+    if cn.real_facts_table is not None:
+        cn_tables.append(cn.real_facts_table)
+    cn_tables.extend(cn.fictional_tables)
+    for tbl in cn_tables:
+        cn_text_parts.extend([tbl.title, tbl.unit_note, *tbl.columns])
+        for row in tbl.rows:
+            cn_text_parts.extend(str(cell) for cell in row)
+    for trap in cn.planted_traps:
+        cn_text_parts.extend(
+            [trap.title, trap.embedded_location, trap.common_mistake, trap.expected_insight]
+        )
+    cn_combined_text = "\n".join(cn_text_parts)
     cjk_count = len(_CJK_CHAR_RE.findall(cn_combined_text))
     found_simplified = sorted({ch for ch in COMMON_SIMPLIFIED_CHARS if ch in cn_combined_text})
     if cjk_count < 20 or found_simplified:
@@ -608,11 +674,25 @@ def verify_jre_paper(paper_json: dict[str, Any], difficulty_mode: str) -> Verifi
         for tbl in df.tables
         if not tbl.is_fictional
     ]
-    if inconsistent_fictional_tables:
-        msg = (
-            "EN fictional data files contain tables marked is_fictional=False: "
-            + ", ".join(inconsistent_fictional_tables)
-        )
+    has_en_tables = any(df.tables for df in en.data_files)
+    missing_en_fictional_file = (
+        effective_mode == "realistic"
+        and has_en_tables
+        and not any(df.is_fictional for df in en.data_files)
+    )
+    if inconsistent_fictional_tables or missing_en_fictional_file:
+        msg_parts: list[str] = []
+        if inconsistent_fictional_tables:
+            msg_parts.append(
+                "EN fictional data files contain tables marked is_fictional=False: "
+                + ", ".join(inconsistent_fictional_tables)
+            )
+        if missing_en_fictional_file:
+            msg_parts.append(
+                "EN question in realistic mode with scenario tables must mark at least one "
+                "Data File with is_fictional=True."
+            )
+        msg = " ".join(msg_parts)
         checks.append(
             VerificationCheck(
                 check_id="en.compliance.fictional_markers",
@@ -710,6 +790,101 @@ def verify_jre_paper(paper_json: dict[str, Any], difficulty_mode: str) -> Verifi
                         message=f"{q_prefix.upper()} question includes a populated framework_scaffold.",
                     )
                 )
+
+    all_passed = len(errors) == 0 and all(chk.passed for chk in checks)
+    return VerificationReport(
+        passed=all_passed,
+        checks=checks,
+        errors=errors,
+        warnings=warnings,
+    )
+
+
+def verify_jre_answer_key(
+    paper_json: dict[str, Any],
+    answer_key_json: dict[str, Any],
+) -> VerificationReport:
+    """Deterministically verify JREAnswerKeyPayload schema and trap-by-trap resolution coverage."""
+    checks: list[VerificationCheck] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    try:
+        ak = JREAnswerKeyPayload.model_validate(answer_key_json)
+    except ValidationError as exc:
+        err_msgs = [f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in exc.errors()]
+        msg = "Answer key JSON failed JREAnswerKeyPayload schema validation: " + "; ".join(err_msgs)
+        return VerificationReport(
+            passed=False,
+            checks=[
+                VerificationCheck(
+                    check_id="ak.schema.validation",
+                    category="structure",
+                    passed=False,
+                    message=msg,
+                )
+            ],
+            errors=[msg],
+            warnings=[],
+        )
+
+    checks.append(
+        VerificationCheck(
+            check_id="ak.schema.validation",
+            category="structure",
+            passed=True,
+            message="JREAnswerKeyPayload Pydantic schema validation passed.",
+        )
+    )
+
+    for q_prefix, q_field, key_obj in (
+        ("cn", "chinese_question", ak.chinese_key),
+        ("en", "english_question", ak.english_key),
+    ):
+        q_data = paper_json.get(q_field) if isinstance(paper_json, dict) else {}
+        planted_traps = (q_data or {}).get("planted_traps") or []
+        expected_ids = [
+            str(t.get("trap_id")).strip()
+            for t in planted_traps
+            if isinstance(t, dict) and str(t.get("trap_id") or "").strip()
+        ]
+
+        resolved_map: dict[str, str] = {}
+        for item in key_obj.trap_resolutions:
+            tid = str(item.get("trap_id") or "").strip()
+            res = str(item.get("resolution") or "").strip()
+            if tid and res:
+                resolved_map[tid] = res
+
+        missing = [tid for tid in expected_ids if tid not in resolved_map]
+        check_id = f"ak.{q_prefix}.trap_resolutions"
+        if missing:
+            msg = (
+                f"{q_prefix.upper()} answer key is missing non-empty trap_resolutions for "
+                f"planted trap_id(s): {', '.join(missing)}."
+            )
+            checks.append(
+                VerificationCheck(
+                    check_id=check_id,
+                    category="compliance",
+                    passed=False,
+                    message=msg,
+                    details={"missing_trap_ids": missing, "expected_trap_ids": expected_ids},
+                )
+            )
+            errors.append(msg)
+        else:
+            checks.append(
+                VerificationCheck(
+                    check_id=check_id,
+                    category="compliance",
+                    passed=True,
+                    message=(
+                        f"{q_prefix.upper()} answer key resolves all {len(expected_ids)} "
+                        "planted trap(s)."
+                    ),
+                )
+            )
 
     all_passed = len(errors) == 0 and all(chk.passed for chk in checks)
     return VerificationReport(

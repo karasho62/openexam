@@ -129,6 +129,74 @@ async def test_byok_header_parsing_and_validation() -> None:
         assert resp.status_code == 200
         assert resp.json()["provider"] == "mock"
 
+        # Base URL forbidden for non-openai_compatible providers -> 400
+        resp = await client.get(
+            "/echo-byok",
+            headers={
+                "X-OpenExam-BYOK-Provider": "openai",
+                "X-OpenExam-BYOK-Model": "gpt-4o",
+                "X-OpenExam-BYOK-Key": "sk-123456",
+                "X-OpenExam-BYOK-Base-URL": "https://evil.example.com/v1",
+            },
+        )
+        assert resp.status_code == 400
+
+        # SSRF private/HTTP base URL rejected for openai_compatible -> 400
+        for bad_url in (
+            "http://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1:8000/v1",
+            "https://10.0.0.1/v1",
+            "http://93.184.216.34/v1",
+        ):
+            resp = await client.get(
+                "/echo-byok",
+                headers={
+                    "X-OpenExam-BYOK-Provider": "openai_compatible",
+                    "X-OpenExam-BYOK-Model": "deepseek-chat",
+                    "X-OpenExam-BYOK-Key": "sk-123456",
+                    "X-OpenExam-BYOK-Base-URL": bad_url,
+                },
+            )
+            assert resp.status_code == 400, f"Expected 400 for {bad_url}, got {resp.status_code}"
+
+        # Malicious model path rejected -> 400
+        resp = await client.get(
+            "/echo-byok",
+            headers={
+                "X-OpenExam-BYOK-Provider": "gemini",
+                "X-OpenExam-BYOK-Model": "../secret?x=1",
+                "X-OpenExam-BYOK-Key": "AIza-123456",
+            },
+        )
+        assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_byok_mock_blocked_for_guests_in_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.config import get_settings
+
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("TESTING", raising=False)
+    get_settings.cache_clear()
+
+    mini = FastAPI()
+
+    @mini.get("/echo-byok")
+    async def echo_byok(byok: BYOKConfig | None = Depends(get_byok_config)) -> dict:
+        return {"provider": byok.provider if byok else None}
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=mini), base_url="http://test") as client:
+            resp = await client.get(
+                "/echo-byok",
+                headers={"X-OpenExam-BYOK-Provider": "mock"},
+            )
+            assert resp.status_code in (400, 403)
+    finally:
+        get_settings.cache_clear()
+
 
 @pytest.mark.asyncio
 async def test_rbac_dependencies(db_session: AsyncSession, test_settings: Settings) -> None:

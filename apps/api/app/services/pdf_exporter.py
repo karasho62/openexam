@@ -1,11 +1,13 @@
-"""Headless Chromium HTML-to-PDF exporter for print-grade exam papers."""
+"""Headless Chromium HTML-to-PDF exporter with concurrency semaphore, LRU cache, and cleanup."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shutil
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
 
 _MACOS_CANDIDATES: tuple[str, ...] = (
@@ -20,6 +22,16 @@ _PATH_CANDIDATES: tuple[str, ...] = (
     "google-chrome",
     "google-chrome-stable",
 )
+
+_PDF_CONCURRENCY_LIMIT = 2
+_PDF_CACHE_MAX_ENTRIES = 32
+_PDF_SEMAPHORE = asyncio.Semaphore(_PDF_CONCURRENCY_LIMIT)
+_PDF_CACHE: OrderedDict[str, bytes] = OrderedDict()
+
+
+def clear_pdf_cache() -> None:
+    """Clear the bounded in-memory PDF render cache."""
+    _PDF_CACHE.clear()
 
 
 def _is_executable_file(path_str: str | None) -> str | None:
@@ -69,50 +81,77 @@ async def html_to_pdf_bytes(
             "or set CHROMIUM_EXECUTABLE_PATH."
         )
 
-    with tempfile.TemporaryDirectory(prefix="openexam-pdf-") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        input_html = tmp_path / "paper.html"
-        output_pdf = tmp_path / "paper.pdf"
-        user_data_dir = tmp_path / "profile"
-        user_data_dir.mkdir(exist_ok=True)
+    cache_key = hashlib.sha256(html.encode("utf-8")).hexdigest()
+    cached = _PDF_CACHE.get(cache_key)
+    if cached is not None:
+        _PDF_CACHE.move_to_end(cache_key)
+        return cached
 
-        input_html.write_text(html, encoding="utf-8")
+    async with _PDF_SEMAPHORE:
+        # Re-check cache after waiting on semaphore in case another coroutine rendered it
+        cached = _PDF_CACHE.get(cache_key)
+        if cached is not None:
+            _PDF_CACHE.move_to_end(cache_key)
+            return cached
 
-        cmd = [
-            binary,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--user-data-dir={user_data_dir}",
-            f"--print-to-pdf={output_pdf}",
-            "--print-to-pdf-no-header",
-            input_html.as_uri(),
-        ]
+        with tempfile.TemporaryDirectory(prefix="openexam-pdf-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            input_html = tmp_path / "paper.html"
+            output_pdf = tmp_path / "paper.pdf"
+            user_data_dir = tmp_path / "profile"
+            user_data_dir.mkdir(exist_ok=True)
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+            input_html.write_text(html, encoding="utf-8")
 
-        try:
-            _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_seconds)
-        except TimeoutError as exc:
-            proc.kill()
-            await proc.wait()
-            raise RuntimeError(f"Chromium PDF rendering timed out after {timeout_seconds}s") from exc
+            cmd = [
+                binary,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-javascript",
+                "--proxy-server=http://127.0.0.1:0",
+                "--no-first-run",
+                "--no-default-browser-check",
+                f"--user-data-dir={user_data_dir}",
+                f"--print-to-pdf={output_pdf}",
+                "--print-to-pdf-no-header",
+                input_html.as_uri(),
+            ]
 
-        if proc.returncode != 0 or not output_pdf.exists():
-            err_excerpt = stderr.decode("utf-8", errors="replace").strip()[:600]
-            raise RuntimeError(
-                f"Chromium PDF export failed (exit={proc.returncode}): {err_excerpt or 'no output produced'}"
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
 
-        pdf_bytes = output_pdf.read_bytes()
-        if not pdf_bytes.startswith(b"%PDF-"):
-            raise RuntimeError("Chromium produced invalid output (missing %PDF- header).")
+            try:
+                try:
+                    _stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=timeout_seconds
+                    )
+                except TimeoutError as exc:
+                    raise RuntimeError(
+                        f"Chromium PDF rendering timed out after {timeout_seconds}s"
+                    ) from exc
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
 
-        return pdf_bytes
+            if proc.returncode != 0 or not output_pdf.exists():
+                err_excerpt = stderr.decode("utf-8", errors="replace").strip()[:600]
+                raise RuntimeError(
+                    f"Chromium PDF export failed (exit={proc.returncode}): {err_excerpt or 'no output produced'}"
+                )
+
+            pdf_bytes = output_pdf.read_bytes()
+            if not pdf_bytes.startswith(b"%PDF-"):
+                raise RuntimeError("Chromium produced invalid output (missing %PDF- header).")
+
+            _PDF_CACHE[cache_key] = pdf_bytes
+            _PDF_CACHE.move_to_end(cache_key)
+            while len(_PDF_CACHE) > _PDF_CACHE_MAX_ENTRIES:
+                _PDF_CACHE.popitem(last=False)
+
+            return pdf_bytes

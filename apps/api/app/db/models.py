@@ -131,7 +131,7 @@ class NewsArticle(Base):
     source_id: Mapped[int | None] = mapped_column(
         ForeignKey("news_sources.id", ondelete="SET NULL"), nullable=True, index=True
     )
-    url_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    url_hash: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     url: Mapped[str] = mapped_column(String(1500), nullable=False)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
@@ -139,6 +139,8 @@ class NewsArticle(Base):
     language: Mapped[str] = mapped_column(String(20), default="zh-HK", nullable=False)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+    __table_args__ = (UniqueConstraint("pack_id", "url_hash", name="uq_article_pack_url_hash"),)
 
     source: Mapped[NewsSource | None] = relationship(back_populates="articles")
 

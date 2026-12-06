@@ -4,22 +4,33 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
   Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Loader2,
   Newspaper,
+  Play,
   Radar,
   RefreshCw,
   Sparkles,
   Users,
 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { formatDateTimeHK, TENSION_LIST } from "@/lib/exam-utils";
+import { useAuth } from "@/lib/auth-context";
+import {
+  formatDateTimeHK,
+  safeExternalUrl,
+  TENSION_LIST,
+} from "@/lib/exam-utils";
 import type { NewsArticleOut, PolicyClusterOut } from "@/lib/types";
 import { TensionBadge } from "@/components/TensionBadge";
 import { GeneratePaperModal } from "@/components/GeneratePaperModal";
 
 export default function PolicyRadarPage() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "admin";
+
   const [activeTab, setActiveTab] = useState<"clusters" | "articles">("clusters");
   const [clusters, setClusters] = useState<PolicyClusterOut[]>([]);
   const [availableDates, setAvailableDates] = useState<string[]>([]);
@@ -30,6 +41,8 @@ export default function PolicyRadarPage() {
   const [articles, setArticles] = useState<NewsArticleOut[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [crawling, setCrawling] = useState(false);
+  const [crawlFeedback, setCrawlFeedback] = useState<string | null>(null);
 
   const [generateCluster, setGenerateCluster] = useState<PolicyClusterOut | null>(null);
   const [generateOpen, setGenerateOpen] = useState(false);
@@ -86,6 +99,31 @@ export default function PolicyRadarPage() {
     setExpandedClusterIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const handleAdminCrawl = async () => {
+    setCrawling(true);
+    setError(null);
+    setCrawlFeedback(null);
+    try {
+      const res = await api.adminRunCrawl({ pack_id: "hk-jre", cluster: true });
+      setCrawlFeedback(
+        `已抓取 ${res.fetched_articles} 篇，聚類 ${res.created_clusters} 個熱點`
+      );
+      if (activeTab === "clusters") {
+        await loadClusters();
+      } else {
+        await loadArticles();
+      }
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : "抓取今日香港熱點失敗，請確認管理員權限與後端服務。"
+      );
+    } finally {
+      setCrawling(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
       {/* Header */}
@@ -104,7 +142,22 @@ export default function PolicyRadarPage() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && (
+              <button
+                type="button"
+                disabled={crawling}
+                onClick={() => void handleAdminCrawl()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#166534] px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-[#14532D] disabled:opacity-50"
+              >
+                {crawling ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                {crawling ? "正在抓取與聚類..." : "立即抓取今日香港熱點"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setActiveTab("clusters")}
@@ -187,6 +240,13 @@ export default function PolicyRadarPage() {
           </div>
         )}
       </section>
+
+      {crawlFeedback && (
+        <div className="mt-6 flex items-center gap-2 rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] px-4 py-3 text-xs font-medium text-[#166534]">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{crawlFeedback}</span>
+        </div>
+      )}
 
       {error && (
         <div className="mt-6 flex items-center justify-between rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-4 text-xs text-[#B91C1C]">
@@ -354,33 +414,42 @@ export default function PolicyRadarPage() {
                             此熱點為主題綜述，暫無獨立新聞條目連結。
                           </p>
                         ) : (
-                          cluster.source_articles.map((art) => (
-                            <div
-                              key={art.id}
-                              className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
-                            >
-                              <div className="min-w-0 flex-1">
-                                <a
-                                  href={art.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 font-medium text-[#0F2942] hover:underline"
-                                >
-                                  <span className="truncate">{art.title}</span>
-                                  <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
-                                </a>
+                          cluster.source_articles.map((art) => {
+                            const safeHref = safeExternalUrl(art.url);
+                            return (
+                              <div
+                                key={art.id}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  {safeHref ? (
+                                    <a
+                                      href={safeHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 font-medium text-[#0F2942] hover:underline"
+                                    >
+                                      <span className="truncate">{art.title}</span>
+                                      <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
+                                    </a>
+                                  ) : (
+                                    <span className="block truncate font-medium text-[#1C232B]">
+                                      {art.title}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex shrink-0 items-center gap-2 text-[11px] text-[#78808A]">
+                                  <span className="rounded bg-white px-1.5 py-0.5 font-medium text-[#525B65] border border-[#E6E3DA]">
+                                    {art.source_name}
+                                  </span>
+                                  <span className="uppercase">{art.language}</span>
+                                  <span className="tabular-nums">
+                                    {formatDateTimeHK(art.published_at)}
+                                  </span>
+                                </div>
                               </div>
-                              <div className="flex shrink-0 items-center gap-2 text-[11px] text-[#78808A]">
-                                <span className="rounded bg-white px-1.5 py-0.5 font-medium text-[#525B65] border border-[#E6E3DA]">
-                                  {art.source_name}
-                                </span>
-                                <span className="uppercase">{art.language}</span>
-                                <span className="tabular-nums">
-                                  {formatDateTimeHK(art.published_at)}
-                                </span>
-                              </div>
-                            </div>
-                          ))
+                            );
+                          })
                         )}
                       </div>
                     )}
@@ -399,40 +468,49 @@ export default function PolicyRadarPage() {
             </div>
           ) : (
             <div className="divide-y divide-[#EDEAE1]">
-              {articles.map((art) => (
-                <div
-                  key={art.id}
-                  className="flex flex-col justify-between gap-2 p-4 hover:bg-[#FAF9F5]/70 sm:flex-row sm:items-start"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#78808A]">
-                      {art.source_name && (
-                        <span className="rounded-sm border border-[#E6E3DA] bg-[#FAF9F5] px-2 py-0.5 font-medium text-[#0F2942]">
-                          {art.source_name}
+              {articles.map((art) => {
+                const safeHref = safeExternalUrl(art.url);
+                return (
+                  <div
+                    key={art.id}
+                    className="flex flex-col justify-between gap-2 p-4 hover:bg-[#FAF9F5]/70 sm:flex-row sm:items-start"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#78808A]">
+                        {art.source_name && (
+                          <span className="rounded-sm border border-[#E6E3DA] bg-[#FAF9F5] px-2 py-0.5 font-medium text-[#0F2942]">
+                            {art.source_name}
+                          </span>
+                        )}
+                        <span className="font-mono uppercase">{art.language}</span>
+                        <span className="tabular-nums">
+                          發佈：{formatDateTimeHK(art.published_at || art.fetched_at)}
+                        </span>
+                      </div>
+                      {safeHref ? (
+                        <a
+                          href={safeHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-1.5 inline-flex items-center gap-1.5 font-editorial text-sm font-bold text-[#0F2942] hover:underline"
+                        >
+                          {art.title}
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                        </a>
+                      ) : (
+                        <span className="mt-1.5 block font-editorial text-sm font-bold text-[#0F2942]">
+                          {art.title}
                         </span>
                       )}
-                      <span className="font-mono uppercase">{art.language}</span>
-                      <span className="tabular-nums">
-                        發佈：{formatDateTimeHK(art.published_at || art.fetched_at)}
-                      </span>
+                      {art.summary && (
+                        <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#525B65]">
+                          {art.summary}
+                        </p>
+                      )}
                     </div>
-                    <a
-                      href={art.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-1.5 inline-flex items-center gap-1.5 font-editorial text-sm font-bold text-[#0F2942] hover:underline"
-                    >
-                      {art.title}
-                      <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                    </a>
-                    {art.summary && (
-                      <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#525B65]">
-                        {art.summary}
-                      </p>
-                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

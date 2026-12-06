@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.security import hash_password
+from app.auth.security import hash_password_async
 from app.config import Settings, get_settings
 from app.db.base import create_all_tables, get_session_factory
 from app.db.models import (
@@ -26,8 +26,8 @@ from app.llm.crypto import encrypt_secret
 from app.llm.providers import MockProvider
 from app.llm.router import LLMRouter
 from app.llm.types import STAGE_DEFAULTS, VALID_STAGES, LLMRequest
+from app.packs import register_builtin_packs, registry
 from app.packs.base import ExamPack
-from app.packs.registry import register_builtin_packs, registry
 from app.pipeline.orchestrator import generate_single_paper
 
 logger = logging.getLogger(__name__)
@@ -39,7 +39,7 @@ async def _seed_admin_user(db: AsyncSession, cfg: Settings) -> User:
     if admin is None:
         admin = User(
             email=email,
-            password_hash=hash_password(cfg.admin_password),
+            password_hash=await hash_password_async(cfg.admin_password),
             display_name=cfg.admin_display_name,
             role="admin",
             daily_grade_quota=999,
@@ -92,8 +92,10 @@ async def _seed_llm_defaults(db: AsyncSession, cfg: Settings) -> LLMProviderConf
         cfg=cfg,
     )
 
+    primary_real: tuple[LLMProviderConfig, str, str] | None = None
+
     if cfg.openai_api_key.strip():
-        await _upsert_provider(
+        openai_prov = await _upsert_provider(
             db,
             name="OpenAI",
             provider_type="openai",
@@ -102,20 +104,28 @@ async def _seed_llm_defaults(db: AsyncSession, cfg: Settings) -> LLMProviderConf
             models=["gpt-4o", "gpt-4o-mini", "gpt-4.1"],
             cfg=cfg,
         )
+        if primary_real is None:
+            primary_real = (openai_prov, "gpt-4o-mini", "gpt-4o")
 
     if cfg.anthropic_api_key.strip():
-        await _upsert_provider(
+        anth_prov = await _upsert_provider(
             db,
             name="Anthropic",
             provider_type="anthropic",
             base_url="https://api.anthropic.com",
             api_key=cfg.anthropic_api_key.strip(),
-            models=["claude-3-5-sonnet-latest", "claude-3-7-sonnet-latest"],
+            models=[
+                "claude-3-5-sonnet-latest",
+                "claude-3-5-haiku-latest",
+                "claude-3-7-sonnet-latest",
+            ],
             cfg=cfg,
         )
+        if primary_real is None:
+            primary_real = (anth_prov, "claude-3-5-haiku-latest", "claude-3-5-sonnet-latest")
 
     if cfg.gemini_api_key.strip():
-        await _upsert_provider(
+        gem_prov = await _upsert_provider(
             db,
             name="Google Gemini",
             provider_type="gemini",
@@ -124,6 +134,8 @@ async def _seed_llm_defaults(db: AsyncSession, cfg: Settings) -> LLMProviderConf
             models=["gemini-2.5-pro", "gemini-2.5-flash"],
             cfg=cfg,
         )
+        if primary_real is None:
+            primary_real = (gem_prov, "gemini-2.5-flash", "gemini-2.5-pro")
 
     for stage in VALID_STAGES:
         existing_route = (
@@ -131,17 +143,23 @@ async def _seed_llm_defaults(db: AsyncSession, cfg: Settings) -> LLMProviderConf
         ).scalar_one_or_none()
         if existing_route is None:
             temp, max_tok = STAGE_DEFAULTS.get(stage, (0.3, 4096))
+            if primary_real is not None:
+                target_prov, fast_model, strong_model = primary_real
+                model_name = fast_model if stage == "fast_screen" else strong_model
+            else:
+                target_prov = mock_provider
+                model_name = "mock-jre-v1"
             db.add(
                 LLMRoutingConfig(
                     stage=stage,
-                    provider_id=mock_provider.id,
-                    model_name="mock-jre-v1",
+                    provider_id=target_prov.id,
+                    model_name=model_name,
                     temperature=temp,
                     max_tokens=max_tok,
                 )
             )
     await db.commit()
-    return mock_provider
+    return primary_real[0] if primary_real is not None else mock_provider
 
 
 async def _seed_pack_sources_and_scheduler(
@@ -215,7 +233,11 @@ async def _seed_initial_showcase(
                 system_prompt="Seed clusters",
                 user_prompt="Seed initial daily clusters",
                 model="mock-jre-v1",
-                context={"as_of_date": today.isoformat(), "articles": []},
+                context={
+                    "pack_id": pack.pack_id,
+                    "as_of_date": today.isoformat(),
+                    "articles": [],
+                },
             )
         )
         parsed = json.loads(resp.content)
@@ -234,8 +256,8 @@ async def _seed_initial_showcase(
             cluster = PolicyCluster(
                 pack_id=pack.pack_id,
                 cluster_date=today,
-                title_zh=str(item.get("title_zh") or "香港公共政策議題")[:300],
-                title_en=str(item.get("title_en") or "Hong Kong Policy Topic")[:300],
+                title_zh=str(item.get("title_zh") or "公共政策議題")[:300],
+                title_en=str(item.get("title_en") or "Public Policy Topic")[:300],
                 tension_archetype=arch,
                 policy_summary=str(item.get("policy_summary") or ""),
                 stakeholders_json=[str(s) for s in (item.get("stakeholders") or [])],
@@ -286,10 +308,11 @@ async def bootstrap_application(
         for pack_id in registry.list_ids():
             pack = registry.get(pack_id)
             await _seed_pack_sources_and_scheduler(session, pack, cfg)
-            try:
-                await _seed_initial_showcase(session, pack, cfg)
-            except Exception:  # noqa: BLE001
-                logger.exception("Showcase seed skipped for pack '%s'", pack_id)
+            if cfg.should_seed_initial_showcase:
+                try:
+                    await _seed_initial_showcase(session, pack, cfg)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Showcase seed skipped for pack '%s'", pack_id)
 
     if db is not None:
         await _run(db)

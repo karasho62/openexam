@@ -33,6 +33,7 @@ from app.packs.hk_jre.taxonomy import (
     FIVE_LAYER_OUTLINE_EN,
     FIVE_LAYER_OUTLINE_ZH,
     RUBRIC_DIMENSIONS,
+    cluster_hk_jre_articles_fallback,
 )
 
 
@@ -931,93 +932,7 @@ def get_mock_clusters(articles: list[dict[str, Any]], as_of_date: str) -> dict[s
     (initial empty-DB bootstrap), returns 4 curated clean-room showcase clusters.
     """
     if articles:
-        archetype_rules: list[tuple[str, str, str, list[str], tuple[str, ...]]] = [
-            (
-                "welfare_distribution",
-                "民生與福利資源配置焦點",
-                "Welfare, Healthcare & Housing Policy Focus",
-                ["勞工及福利局", "醫務衞生局", "房屋局", "基層及長者市民", "社會服務機構"],
-                ("醫療", "醫院", "公屋", "房屋", "長者", "福利", "綜援", "津貼", "基層", "housing", "hospital", "health", "elderly", "welfare"),
-            ),
-            (
-                "economy_industry",
-                "經濟轉型、公共財政與產業政策焦點",
-                "Economic Competitiveness, Budget & Industry Focus",
-                ["財政司司長辦公室", "商務及經濟發展局", "本地中小企", "金融及旅遊業界", "納稅人"],
-                ("經濟", "財政", "預算", "貿易", "金融", "旅遊", "盛事", "機場", "港口", "股市", "economy", "trade", "finance", "tourism", "budget", "market"),
-            ),
-            (
-                "regulation_freedom",
-                "公共規管、執法與營商彈性焦點",
-                "Public Regulation, Safety & Market Freedom Focus",
-                ["相關政策局及執法部門", "業界商會", "前線從業員", "消費者及市民", "立法會議員"],
-                ("規管", "法例", "條例", "罰款", "牌照", "監管", "執法", "安全", "控煙", "交通", "regulation", "law", "bill", "license", "safety", "transport"),
-            ),
-            (
-                "resources_environment",
-                "土地資源、基建發展與環境可持續焦點",
-                "Land Supply, Infrastructure & Sustainability Focus",
-                ["發展局", "環境及生態局", "環保團體", "建造及物業業界", "受影響社區居民"],
-                ("環保", "減廢", "碳", "能源", "氣候", "垃圾", "回收", "土地", "北部都會區", "基建", "climate", "energy", "waste", "land", "green", "environment"),
-            ),
-            (
-                "tech_new_economy",
-                "創科監管、人工智能與數碼經濟焦點",
-                "AI Governance, Digital Economy & Innovation Focus",
-                ["創新科技及工業局", "科技企業及初創", "傳統受影響從業員", "私隱專員公署", "數碼服務用戶"],
-                ("科技", "創科", "數碼", "人工智能", "網約", "平台", "網絡", "數據", "私隱", "tech", "digital", "cyber", "data", "platform", "innovation"),
-            ),
-            (
-                "social_consensus",
-                "教育、文化保育與社會價值共識焦點",
-                "Education, Culture & Social Consensus Focus",
-                ["教育局", "文化體育及旅遊局", "學界及家長", "青年及社區組織", "公眾人士"],
-                ("教育", "學校", "大學", "學生", "青年", "文化", "體育", "社區", "保育", "education", "school", "university", "youth", "culture", "community"),
-            ),
-        ]
-
-        buckets: dict[str, list[dict[str, Any]]] = {}
-        for art in articles:
-            blob = f"{art.get('title', '')} {art.get('summary', '')}".lower()
-            matched_arch = "regulation_freedom"
-            best_hits = 0
-            for arch_id, _zh, _en, _st, kws in archetype_rules:
-                hits = sum(1 for kw in kws if kw in blob)
-                if hits > best_hits:
-                    best_hits = hits
-                    matched_arch = arch_id
-            buckets.setdefault(matched_arch, []).append(art)
-
-        live_clusters: list[dict[str, Any]] = []
-        for arch_id, label_zh, label_en, stakeholders, _kws in archetype_rules:
-            group = buckets.get(arch_id)
-            if not group:
-                continue
-            lead_zh = next((a for a in group if str(a.get("language", "")).startswith("zh")), group[0])
-            lead_en = next((a for a in group if str(a.get("language", "")).startswith("en")), group[0])
-            zh_headline = str(lead_zh.get("title", "")).strip()[:120]
-            en_headline = str(lead_en.get("title", "")).strip()[:120]
-            source_names = sorted({str(a.get("source_name", "HK Media")) for a in group[:5]})
-            summary_parts = [
-                f"綜合 {', '.join(source_names[:3])} 等 {len(group)} 篇最新報道：{zh_headline}。"
-            ]
-            for extra in group[1:3]:
-                t = str(extra.get("title", "")).strip()
-                if t and t != zh_headline:
-                    summary_parts.append(f"相關動態：{t[:90]}。")
-            live_clusters.append(
-                {
-                    "title_zh": f"【{label_zh}】{zh_headline}"[:280],
-                    "title_en": f"[{label_en}] {en_headline}"[:280],
-                    "tension_archetype": arch_id,
-                    "policy_summary": " ".join(summary_parts)[:600],
-                    "stakeholders": stakeholders,
-                    "source_article_ids": [
-                        int(a["id"]) for a in group[:8] if a.get("id") is not None
-                    ],
-                    "score": min(96, 76 + len(group) * 2),
-                }
-            )
+        live_clusters = cluster_hk_jre_articles_fallback(articles)
         if live_clusters:
             return {"as_of_date": _today_str(as_of_date), "clusters": live_clusters}
 
@@ -1417,50 +1332,66 @@ def get_mock_grading_report(
     else:
         band = "D (Below Pass)"
 
-    # Build EO guardrails using real deterministic_metrics
+    # Build EO guardrails aligned with EO_GUARDRAILS using real deterministic_metrics
+    para_count = int(deterministic_metrics.get("paragraph_count", 0))
+    five_layer_ok = para_count >= 4
+    five_layer_note = (
+        f"Structured across {para_count} paragraphs supporting five-layer executive progression."
+        if five_layer_ok
+        else f"Only {para_count} paragraph(s) detected; expand into five distinct layers (context/stance, appraisal, counterargument, safeguards, conclusion)."
+    )
+
     if q_key == "cn":
         colloq_cnt = int(deterministic_metrics.get("cantonese_colloquialism_count", 0))
         simp_cnt = int(deterministic_metrics.get("simplified_char_warning_count", 0))
+        concise_ok = colloq_cnt == 0 and simp_cnt == 0 and para_count >= 3
+        concise_note = (
+            "未發現粵語口語字或簡體字，段落精煉且便於考官掃讀。"
+            if concise_ok
+            else f"偵測到 {colloq_cnt} 處粵語口語字及 {simp_cnt} 處簡體字（段落數={para_count}），建議改用精煉香港標準書面繁體中文。"
+        )
         register_ok = colloq_cnt == 0 and simp_cnt == 0
         register_note = (
-            "未發現粵語口語字或簡體字，書面政務語體合格。"
+            "全篇維持客觀政務公文語域與一致論證力度。"
             if register_ok
-            else f"偵測到 {colloq_cnt} 處粵語口語字及 {simp_cnt} 處簡體字，建議全面改為香港標準書面繁體中文。"
-        )
-        crisp_ok = int(deterministic_metrics.get("paragraph_count", 0)) >= 3
-        crisp_note = (
-            "段落劃分清晰，便於考官掃讀核心立場。"
-            if crisp_ok
-            else "段落數偏少，建議依五層結構分段並以鮮明主題句統領每段。"
+            else "須消除口語化字眼並保持客觀第三人稱政務語域。"
         )
     else:
         sec_pronoun = int(deterministic_metrics.get("second_person_pronoun_count", 0))
         avg_sent = float(deterministic_metrics.get("avg_words_per_sentence", 0.0))
+        concise_ok = 0 < avg_sent <= 22.0
+        concise_note = (
+            f"Average sentence length ({avg_sent} words) meets the <=22-word civil-service benchmark."
+            if concise_ok
+            else f"Average sentence length is {avg_sent} words (target <=22 words for crisp official prose)."
+        )
         register_ok = sec_pronoun == 0
         register_note = (
             "Formal third-person / restrained advisory register maintained (zero informal 'you/your')."
             if register_ok
             else f"Flagged {sec_pronoun} informal second-person pronoun(s); replace 'you/your' with 'the Bureau' or neutral institutional phrasing."
         )
-        crisp_ok = 0 < avg_sent <= 22.0
-        crisp_note = (
-            f"Average sentence length ({avg_sent} words) meets the <=22-word civil-service benchmark."
-            if crisp_ok
-            else f"Average sentence length is {avg_sent} words (target <=22 words for crisp official prose)."
-        )
 
     eo_guardrails = [
-        EOStyleGuardrailCheck(check_name=EO_GUARDRAILS[0]["check_name"], passed=register_ok, note=register_note),
-        EOStyleGuardrailCheck(check_name=EO_GUARDRAILS[1]["check_name"], passed=crisp_ok, note=crisp_note),
+        EOStyleGuardrailCheck(
+            check_name=EO_GUARDRAILS[0]["check_name"],
+            passed=five_layer_ok,
+            note=five_layer_note,
+        ),
+        EOStyleGuardrailCheck(
+            check_name=EO_GUARDRAILS[1]["check_name"],
+            passed=concise_ok,
+            note=concise_note,
+        ),
         EOStyleGuardrailCheck(
             check_name=EO_GUARDRAILS[2]["check_name"],
-            passed=True,
-            note="Checked against paper tables and verified math assertions; continue citing exact denominators.",
+            passed=register_ok,
+            note=register_note,
         ),
         EOStyleGuardrailCheck(
             check_name=EO_GUARDRAILS[3]["check_name"],
             passed=handled_count >= 1,
-            note="Maintain balanced executive tone with explicit institutional ownership, statutory authority, and review KPIs.",
+            note="Maintain constructive civil-service framing without polemically attacking existing government policy.",
         ),
     ]
 

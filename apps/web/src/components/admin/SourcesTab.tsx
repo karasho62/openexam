@@ -12,7 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { formatDateTimeHK } from "@/lib/exam-utils";
+import { formatDateTimeHK, safeExternalUrl } from "@/lib/exam-utils";
 import type { CrawlRunResponse, NewsSourceOut } from "@/lib/types";
 
 export function SourcesTab() {
@@ -214,7 +214,7 @@ export function SourcesTab() {
               className="rounded-md border border-[#D5D0C3] bg-white px-3 py-2 text-xs"
             >
               <option value="zh-HK">zh-HK (繁體中文)</option>
-              <option value="en-HK">en-HK (English)</option>
+              <option value="en">en (English)</option>
             </select>
             <select
               value={category}
@@ -306,15 +306,27 @@ export function SourcesTab() {
                       <div className="font-semibold text-[#0F2942]">
                         {src.name}
                       </div>
-                      <a
-                        href={src.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex max-w-xs items-center gap-1 truncate font-mono text-[11px] text-[#78808A] hover:text-[#0F2942]"
-                      >
-                        <span className="truncate">{src.url}</span>
-                        <ExternalLink className="h-2.5 w-2.5 shrink-0" />
-                      </a>
+                      {(() => {
+                        const safeHref = safeExternalUrl(src.url);
+                        if (!safeHref) {
+                          return (
+                            <span className="block max-w-xs truncate font-mono text-[11px] text-[#78808A]">
+                              {src.url}
+                            </span>
+                          );
+                        }
+                        return (
+                          <a
+                            href={safeHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex max-w-xs items-center gap-1 truncate font-mono text-[11px] text-[#78808A] hover:text-[#0F2942]"
+                          >
+                            <span className="truncate">{src.url}</span>
+                            <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                          </a>
+                        );
+                      })()}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <span className="rounded-sm border border-[#E6E3DA] bg-[#FAF9F5] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#0F2942]">

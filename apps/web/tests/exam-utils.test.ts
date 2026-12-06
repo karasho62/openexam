@@ -5,8 +5,12 @@ import {
   estimateManuscriptPages,
   formatCountdown,
   getCurrentTimerPhase,
+  getRubricDimensionLabel,
   getTensionMeta,
+  RUBRIC_DIMENSION_LABELS,
+  safeExternalUrl,
   TENSION_LIST,
+  TIMER_PRESETS,
 } from "@/lib/exam-utils";
 
 describe("exam-utils: 3-hour timer formatting & phase presets", () => {
@@ -32,7 +36,8 @@ describe("exam-utils: 3-hour timer formatting & phase presets", () => {
     expect(secondHalf.overallProgressPercent).toBe(50);
   });
 
-  it("computes 60/60/20/20/20 EO Classroom split phases accurately", () => {
+  it("computes 60/60/20/20/20 segmented strategy split phases accurately", () => {
+    expect(TIMER_PRESETS.eo_60_60_20_20_20.nameZh).toBe("60/60/20/20/20 分段審題策略");
     // 0-20m: CN outline
     expect(getCurrentTimerPhase(600, "eo_60_60_20_20_20").phase.id).toBe("cn_plan");
     // 20-80m: CN draft
@@ -108,5 +113,57 @@ describe("exam-utils: Tension archetype metadata", () => {
 
     const fallback = getTensionMeta("unknown_archetype");
     expect(fallback.nameZh).toBe("unknown_archetype");
+  });
+});
+
+describe("exam-utils: safeExternalUrl validation", () => {
+  it("allows valid https and http URLs and returns normalized URL strings", () => {
+    expect(safeExternalUrl("https://www.info.gov.hk/gia/general/202604/01.htm")).toBe(
+      "https://www.info.gov.hk/gia/general/202604/01.htm"
+    );
+    expect(safeExternalUrl("  http://example.hk/rss.xml  ")).toBe(
+      "http://example.hk/rss.xml"
+    );
+  });
+
+  it("rejects javascript:, data:, non-http protocols, and invalid strings", () => {
+    expect(safeExternalUrl("javascript:alert(1)")).toBeNull();
+    expect(safeExternalUrl("JAVASCRIPT:alert(document.cookie)")).toBeNull();
+    expect(safeExternalUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(safeExternalUrl("vbscript:msgbox(1)")).toBeNull();
+    expect(safeExternalUrl("ftp://files.example.hk/report.pdf")).toBeNull();
+    expect(safeExternalUrl("/papers/1")).toBeNull();
+    expect(safeExternalUrl("not a url")).toBeNull();
+    expect(safeExternalUrl("")).toBeNull();
+    expect(safeExternalUrl("   ")).toBeNull();
+    expect(safeExternalUrl(null)).toBeNull();
+    expect(safeExternalUrl(undefined)).toBeNull();
+  });
+});
+
+describe("exam-utils: rubric dimension label mapping", () => {
+  it("maps both existing and aligned spec dimension IDs to bilingual labels", () => {
+    expect(getRubricDimensionLabel("evidence_boundaries")).toBe(
+      "證據邊界（不編造數據） · Evidence Boundaries"
+    );
+    const expectedIds = [
+      "evidence_boundaries",
+      "task_coverage_framing",
+      "stance_tradeoff_clarity",
+      "quantitative_denominator_accuracy",
+      "multi_stakeholder_steelmanning",
+      "statutory_fiscal_feasibility",
+      "distinct_recommendations",
+      "civil_service_prose_structure",
+      "issue_framing_stance",
+    ];
+    for (const id of expectedIds) {
+      expect(RUBRIC_DIMENSION_LABELS[id]).toBeTruthy();
+      expect(getRubricDimensionLabel(id)).toBe(RUBRIC_DIMENSION_LABELS[id]);
+    }
+  });
+
+  it("falls back cleanly to raw input for unknown dimension names", () => {
+    expect(getRubricDimensionLabel("custom_dimension")).toBe("custom_dimension");
   });
 });

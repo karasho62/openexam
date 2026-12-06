@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import time
+import urllib.parse
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from typing import Any
 
 import certifi
 import httpx
-from pydantic import BaseModel
 
 from app.llm.crypto import redact_secret_from_text
 from app.llm.types import LLMProviderError, LLMRequest, LLMResponse
+from app.packs.registry import registry
+from app.security_net import validate_model_name
 
 DEFAULT_TIMEOUT_SECONDS = 90.0
 
@@ -27,10 +27,54 @@ class BaseLLMProvider(ABC):
     """Abstract async LLM provider."""
 
     provider_name: str = "base"
+    api_key: str = ""
+    _http_client: httpx.AsyncClient | None = None
 
     @abstractmethod
     async def complete(self, request: LLMRequest) -> LLMResponse:
         ...
+
+    async def _post_json(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        secret_to_redact: str = "",
+        *,
+        retry_without_key_on_400: str | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        """POST JSON payload, redact secrets BEFORE truncating errors, and parse JSON safely."""
+        t0 = time.perf_counter()
+        owns_client = self._http_client is None
+        client = self._http_client or _make_async_client()
+        try:
+            resp = await client.post(url, headers=headers, json=payload)
+            if (
+                retry_without_key_on_400
+                and resp.status_code == 400
+                and retry_without_key_on_400 in payload
+            ):
+                fallback_payload = {
+                    k: v for k, v in payload.items() if k != retry_without_key_on_400
+                }
+                resp = await client.post(url, headers=headers, json=fallback_payload)
+            if resp.status_code >= 400:
+                body = redact_secret_from_text(resp.text, secret_to_redact)[:500]
+                raise LLMProviderError(
+                    f"{self.provider_name} HTTP {resp.status_code}: {body}"
+                )
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("Expected JSON object response from LLM provider.")
+        except (httpx.HTTPError, ValueError) as exc:
+            msg = redact_secret_from_text(str(exc), secret_to_redact)[:500]
+            raise LLMProviderError(f"{self.provider_name} request error: {msg}") from exc
+        finally:
+            if owns_client:
+                await client.aclose()
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return data, latency_ms
 
     async def test_connection(self, model: str) -> tuple[bool, int, str]:
         """Run a minimal ping prompt to verify credentials and connectivity."""
@@ -51,7 +95,8 @@ class BaseLLMProvider(ABC):
             return True, elapsed, f"Connected ({resp.model or model}, {len(resp.content)} chars)."
         except Exception as exc:  # noqa: BLE001
             elapsed = int((time.perf_counter() - t0) * 1000)
-            return False, elapsed, str(exc)[:300]
+            safe_err = redact_secret_from_text(str(exc), getattr(self, "api_key", ""))[:300]
+            return False, elapsed, safe_err
 
 
 class OpenAICompatibleProvider(BaseLLMProvider):
@@ -87,29 +132,13 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        t0 = time.perf_counter()
-        owns_client = self._http_client is None
-        client = self._http_client or _make_async_client()
-        try:
-            resp = await client.post(url, headers=headers, json=payload)
-            # Some OpenAI-compatible endpoints reject response_format; retry once without it.
-            if resp.status_code == 400 and "response_format" in payload:
-                payload.pop("response_format", None)
-                resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                body = redact_secret_from_text(resp.text[:500], self.api_key)
-                raise LLMProviderError(
-                    f"{self.provider_name} HTTP {resp.status_code}: {body}"
-                )
-            data = resp.json()
-        except httpx.HTTPError as exc:
-            msg = redact_secret_from_text(str(exc), self.api_key)
-            raise LLMProviderError(f"{self.provider_name} network error: {msg}") from exc
-        finally:
-            if owns_client:
-                await client.aclose()
-
-        latency_ms = int((time.perf_counter() - t0) * 1000)
+        data, latency_ms = await self._post_json(
+            url=url,
+            headers=headers,
+            payload=payload,
+            secret_to_redact=self.api_key,
+            retry_without_key_on_400="response_format",
+        )
         choices = data.get("choices") or []
         if not choices:
             raise LLMProviderError(f"{self.provider_name} returned empty choices.")
@@ -159,23 +188,12 @@ class AnthropicProvider(BaseLLMProvider):
             "messages": [{"role": "user", "content": request.user_prompt}],
         }
 
-        t0 = time.perf_counter()
-        owns_client = self._http_client is None
-        client = self._http_client or _make_async_client()
-        try:
-            resp = await client.post(endpoint, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                body = redact_secret_from_text(resp.text[:500], self.api_key)
-                raise LLMProviderError(f"anthropic HTTP {resp.status_code}: {body}")
-            data = resp.json()
-        except httpx.HTTPError as exc:
-            msg = redact_secret_from_text(str(exc), self.api_key)
-            raise LLMProviderError(f"anthropic network error: {msg}") from exc
-        finally:
-            if owns_client:
-                await client.aclose()
-
-        latency_ms = int((time.perf_counter() - t0) * 1000)
+        data, latency_ms = await self._post_json(
+            url=endpoint,
+            headers=headers,
+            payload=payload,
+            secret_to_redact=self.api_key,
+        )
         blocks = data.get("content") or []
         text_parts = [
             str(b.get("text", ""))
@@ -212,7 +230,13 @@ class GeminiProvider(BaseLLMProvider):
         self._http_client = http_client
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
-        url = f"{self.base_url}/models/{request.model}:generateContent"
+        try:
+            safe_model = validate_model_name(request.model)
+        except ValueError as exc:
+            raise LLMProviderError(f"gemini invalid model name: {exc}") from exc
+
+        encoded_model = urllib.parse.quote(safe_model, safe="._-")
+        url = f"{self.base_url}/models/{encoded_model}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self.api_key,
@@ -230,23 +254,12 @@ class GeminiProvider(BaseLLMProvider):
             "generationConfig": gen_config,
         }
 
-        t0 = time.perf_counter()
-        owns_client = self._http_client is None
-        client = self._http_client or _make_async_client()
-        try:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                body = redact_secret_from_text(resp.text[:500], self.api_key)
-                raise LLMProviderError(f"gemini HTTP {resp.status_code}: {body}")
-            data = resp.json()
-        except httpx.HTTPError as exc:
-            msg = redact_secret_from_text(str(exc), self.api_key)
-            raise LLMProviderError(f"gemini network error: {msg}") from exc
-        finally:
-            if owns_client:
-                await client.aclose()
-
-        latency_ms = int((time.perf_counter() - t0) * 1000)
+        data, latency_ms = await self._post_json(
+            url=url,
+            headers=headers,
+            payload=payload,
+            secret_to_redact=self.api_key,
+        )
         candidates = data.get("candidates") or []
         if not candidates:
             raise LLMProviderError("gemini returned no candidates.")
@@ -258,94 +271,32 @@ class GeminiProvider(BaseLLMProvider):
             prompt_tokens=int(usage.get("promptTokenCount") or 0),
             completion_tokens=int(usage.get("candidatesTokenCount") or 0),
             latency_ms=latency_ms,
-            model=request.model,
+            model=safe_model,
             provider_name=self.provider_name,
         )
 
 
-def _call_fixture_safely(fn: Callable[..., Any], context: dict[str, Any]) -> Any:
-    """Invoke a mock fixture function passing only kwargs accepted by its signature."""
-    sig = inspect.signature(fn)
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    if accepts_var_kw:
-        return fn(**context)
-
-    filtered: dict[str, Any] = {}
-    for name, param in sig.parameters.items():
-        if name in context:
-            filtered[name] = context[name]
-        elif param.default is inspect.Parameter.empty:
-            # Map common alias keys when fixture parameter names vary slightly
-            alias_map: dict[str, tuple[str, ...]] = {
-                "paper": ("paper_json",),
-                "paper_json": ("paper",),
-                "answer_key": ("answer_key_json",),
-                "answer_key_json": ("answer_key",),
-                "metrics": ("deterministic_metrics",),
-                "deterministic_metrics": ("metrics",),
-                "variant": ("seed_index", "paper_index", "index"),
-                "index": ("variant", "seed_index"),
-                "as_of_date": ("cluster_date", "date"),
-                "date": ("as_of_date", "cluster_date"),
-                "essay": ("essay_text",),
-                "essay_text": ("essay",),
-                "mode": ("difficulty_mode",),
-                "difficulty_mode": ("mode",),
-            }
-            for alias in alias_map.get(name, ()):
-                if alias in context:
-                    filtered[name] = context[alias]
-                    break
-    return fn(**filtered)
-
-
 class MockProvider(BaseLLMProvider):
-    """Deterministic zero-cost local provider backed by HK JRE pack mock fixtures."""
+    """Deterministic zero-cost local provider delegating to registered ExamPack mock hooks."""
 
     def __init__(self, provider_name: str = "Mock (Local Dev)") -> None:
         self.provider_name = provider_name
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         t0 = time.perf_counter()
-        from app.packs.hk_jre import mock_fixtures
+        ctx = dict(request.context)
+        pack_id = str(ctx.get("pack_id") or "").strip()
 
-        stage_map: dict[str, str] = {
-            "fast_screen": "get_mock_clusters",
-            "blueprint": "get_mock_blueprint",
-            "paper_draft": "get_mock_paper",
-            "answer_key": "get_mock_answer_key",
-            "grader": "get_mock_grading_report",
-        }
-        fn_name = stage_map.get(request.stage)
-        if fn_name and hasattr(mock_fixtures, fn_name):
-            fn = getattr(mock_fixtures, fn_name)
-            ctx = dict(request.context)
-            if request.stage == "fast_screen":
-                ctx.setdefault("articles", [])
-                ctx.setdefault("as_of_date", "")
-            elif request.stage == "paper_draft":
-                bp = ctx.get("blueprint")
-                if isinstance(bp, dict) and "variant" in bp:
-                    ctx["variant"] = bp["variant"]
-                elif "topic_hint" not in ctx:
-                    cn_t = ctx.get("cn_topic") if isinstance(ctx.get("cn_topic"), dict) else {}
-                    hint = " ".join(
-                        str(v)
-                        for v in (
-                            cn_t.get("title_zh", ""),
-                            cn_t.get("tension_archetype", ""),
-                        )
-                        if v
-                    ).strip()
-                    if hint:
-                        ctx["topic_hint"] = hint
-            result = _call_fixture_safely(fn, ctx)
-            if isinstance(result, BaseModel):
-                payload_obj: Any = result.model_dump()
-            else:
-                payload_obj = result
+        pack = None
+        if pack_id and pack_id in registry.list_ids():
+            pack = registry.get(pack_id)
+        else:
+            pack_ids = registry.list_ids()
+            if pack_ids:
+                pack = registry.get(pack_ids[0])
+
+        if pack is not None:
+            payload_obj: Any = pack.mock_stage_response(request.stage, ctx)
             content = json.dumps(payload_obj, ensure_ascii=False)
         else:
             content = json.dumps({"status": "ok", "stage": request.stage})

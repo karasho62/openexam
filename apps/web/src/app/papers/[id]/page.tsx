@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
@@ -17,6 +17,7 @@ import {
   KeyRound,
   Loader2,
   Pause,
+  PenLine,
   PenTool,
   Play,
   RotateCcw,
@@ -32,6 +33,8 @@ import {
   estimateManuscriptPages,
   formatCountdown,
   getCurrentTimerPhase,
+  getRatingStyle,
+  safeExternalUrl,
   TIMER_PRESETS,
   TOTAL_EXAM_SECONDS,
   type TimerPresetId,
@@ -70,9 +73,9 @@ export default function ExamSimulatorPage() {
 
   // Question & Pane Tabs
   const [questionKey, setQuestionKey] = useState<QuestionKey>("cn");
-  const [leftTab, setLeftTab] = useState<"materials" | "scaffold" | "answers">(
-    "materials"
-  );
+  const [leftTab, setLeftTab] = useState<
+    "materials" | "scaffold" | "answers" | "annotated"
+  >("materials");
   const [rightTab, setRightTab] = useState<"write" | "critique">("write");
   const [activeFileIndex, setActiveFileIndex] = useState(0);
   const [revealedAnswers, setRevealedAnswers] = useState<
@@ -94,37 +97,84 @@ export default function ExamSimulatorPage() {
     Record<QuestionKey, number | undefined>
   >({ cn: undefined, en: undefined });
   const [gradingReports, setGradingReports] = useState<
-    Record<QuestionKey, { report: JREGradingReport; persisted: boolean } | null>
+    Record<
+      QuestionKey,
+      { report: JREGradingReport; persisted: boolean; essayText: string } | null
+    >
   >({ cn: null, en: null });
+  const [draftsHydrated, setDraftsHydrated] = useState(false);
 
   const [savingDraft, setSavingDraft] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [gradingLoading, setGradingLoading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const lastCloudSavedRef = useRef<Record<QuestionKey, string>>({
+    cn: "",
+    en: "",
+  });
+  const elapsedSecondsRef = useRef(elapsedSeconds);
+  const savingDraftRef = useRef(savingDraft);
+  const gradingLoadingRef = useRef(gradingLoading);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    elapsedSecondsRef.current = elapsedSeconds;
+  }, [elapsedSeconds]);
+
+  useEffect(() => {
+    savingDraftRef.current = savingDraft;
+  }, [savingDraft]);
+
+  useEffect(() => {
+    gradingLoadingRef.current = gradingLoading;
+  }, [gradingLoading]);
+
   // Fetch Paper
   useEffect(() => {
     if (!paperId) return;
+    let cancelled = false;
     setLoading(true);
     setLoadError(null);
     void api
       .getPaper(paperId)
       .then((detail) => {
-        setPaper(detail);
+        if (!cancelled) {
+          setPaper(detail);
+        }
       })
       .catch((err) => {
-        setLoadError(
-          err instanceof ApiError
-            ? err.detail
-            : "無法載入試卷內容，請確認試卷編號是否正確。"
-        );
+        if (!cancelled) {
+          setLoadError(
+            err instanceof ApiError
+              ? err.detail
+              : "無法載入試卷內容，請確認試卷編號是否正確。"
+          );
+        }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [paperId]);
 
   // Load saved drafts (localStorage first, then server override if logged in)
   useEffect(() => {
     if (!paper) return;
+    let cancelled = false;
+    setDraftsHydrated(false);
+    lastCloudSavedRef.current = { cn: "", en: "" };
 
     const nextDrafts: Record<QuestionKey, string> = { cn: "", en: "" };
     if (typeof window !== "undefined") {
@@ -138,45 +188,128 @@ export default function ExamSimulatorPage() {
       }
     }
     setDrafts(nextDrafts);
+    setAttemptIds({ cn: undefined, en: undefined });
+    setGradingReports({ cn: null, en: null });
 
     if (authenticated) {
       void api
         .listAttempts(paper.id)
         .then((res) => {
+          if (cancelled) return;
           const updatedDrafts = { ...nextDrafts };
+          const seenDraft: Record<QuestionKey, boolean> = {
+            cn: false,
+            en: false,
+          };
           const nextAttemptIds: Record<QuestionKey, number | undefined> = {
             cn: undefined,
             en: undefined,
           };
           const nextGradings: Record<
             QuestionKey,
-            { report: JREGradingReport; persisted: boolean } | null
+            { report: JREGradingReport; persisted: boolean; essayText: string } | null
           > = { cn: null, en: null };
+          const nextRevealed: Record<QuestionKey, boolean> = {
+            cn: false,
+            en: false,
+          };
 
           for (const att of res.items) {
             const qk = att.question_key;
-            if (!nextAttemptIds[qk]) {
+            if (!seenDraft[qk] && att.draft_text) {
+              seenDraft[qk] = true;
+              updatedDrafts[qk] = att.draft_text;
+              lastCloudSavedRef.current[qk] = att.draft_text;
+            }
+            if (att.status === "draft" && !nextAttemptIds[qk]) {
               nextAttemptIds[qk] = att.id;
-              if (att.draft_text) {
-                updatedDrafts[qk] = att.draft_text;
-              }
-              if (att.grading_json) {
-                nextGradings[qk] = {
-                  report: att.grading_json,
-                  persisted: true,
-                };
-              }
+            }
+            if (!nextGradings[qk] && att.grading_json) {
+              nextGradings[qk] = {
+                report: att.grading_json,
+                persisted: true,
+                essayText: att.draft_text || updatedDrafts[qk] || "",
+              };
+              nextRevealed[qk] = true;
             }
           }
           setDrafts(updatedDrafts);
           setAttemptIds(nextAttemptIds);
           setGradingReports(nextGradings);
+          setRevealedAnswers((prev) => ({
+            cn: prev.cn || nextRevealed.cn,
+            en: prev.en || nextRevealed.en,
+          }));
         })
         .catch(() => {
           // Non-fatal; fallback to localStorage
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setDraftsHydrated(true);
+          }
         });
+    } else {
+      setDraftsHydrated(true);
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [paper, authenticated]);
+
+  // Debounced automatic cloud draft save (~3.5s after typing stops) for authenticated users
+  useEffect(() => {
+    if (!paper || !authenticated || !draftsHydrated) return;
+    const activeQuestion = questionKey;
+    const draftSnapshot = drafts[activeQuestion];
+    if (draftSnapshot === lastCloudSavedRef.current[activeQuestion]) return;
+    if (!draftSnapshot.trim() && !lastCloudSavedRef.current[activeQuestion]) return;
+
+    let cancelled = false;
+    const timerId = window.setTimeout(async () => {
+      if (cancelled || savingDraftRef.current || gradingLoadingRef.current) {
+        return;
+      }
+      savingDraftRef.current = true;
+      setSavingDraft(true);
+      try {
+        const saved = await api.saveDraft({
+          paper_id: paper.id,
+          question_key: activeQuestion,
+          draft_text: draftSnapshot,
+          elapsed_seconds: elapsedSecondsRef.current,
+        });
+        if (!mountedRef.current) return;
+        lastCloudSavedRef.current[activeQuestion] = draftSnapshot;
+        if (!cancelled) {
+          setAttemptIds((prev) => ({
+            ...prev,
+            [activeQuestion]: saved.status === "draft" ? saved.id : undefined,
+          }));
+          setSaveFeedback(
+            `已自動同步至雲端 (${new Date().toLocaleTimeString("zh-HK", {
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: false,
+            })})`
+          );
+        }
+      } catch {
+        // Non-fatal; localStorage copy remains intact
+      } finally {
+        savingDraftRef.current = false;
+        if (mountedRef.current) {
+          setSavingDraft(false);
+        }
+      }
+    }, 3500);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [paper, authenticated, draftsHydrated, questionKey, drafts]);
 
   // Live 1-second timer ticker
   useEffect(() => {
@@ -218,6 +351,7 @@ export default function ExamSimulatorPage() {
 
   const handleSaveDraft = useCallback(async () => {
     if (!paper) return;
+    savingDraftRef.current = true;
     setSavingDraft(true);
     setActionError(null);
     setSaveFeedback(null);
@@ -234,19 +368,25 @@ export default function ExamSimulatorPage() {
     }
 
     if (!authenticated) {
+      savingDraftRef.current = false;
       setSavingDraft(false);
       setSaveFeedback("已暫存至瀏覽器本地（登入後可雲端同步）");
       return;
     }
 
     try {
+      const draftSnapshot = drafts[questionKey];
       const saved = await api.saveDraft({
         paper_id: paper.id,
         question_key: questionKey,
-        draft_text: drafts[questionKey],
+        draft_text: draftSnapshot,
         elapsed_seconds: elapsedSeconds,
       });
-      setAttemptIds((prev) => ({ ...prev, [questionKey]: saved.id }));
+      lastCloudSavedRef.current[questionKey] = draftSnapshot;
+      setAttemptIds((prev) => ({
+        ...prev,
+        [questionKey]: saved.status === "draft" ? saved.id : undefined,
+      }));
       setSaveFeedback(
         `已同步至伺服器 (${new Date().toLocaleTimeString("zh-HK", {
           hour: "2-digit",
@@ -259,6 +399,7 @@ export default function ExamSimulatorPage() {
         err instanceof ApiError ? err.detail : "儲存草稿至伺服器失敗，但已備份於本地。"
       );
     } finally {
+      savingDraftRef.current = false;
       setSavingDraft(false);
     }
   }, [paper, questionKey, drafts, authenticated, elapsedSeconds]);
@@ -281,13 +422,25 @@ export default function ExamSimulatorPage() {
         elapsed_seconds: elapsedSeconds,
         attempt_id: attemptIds[questionKey],
       });
-      if (res.attempt) {
-        setAttemptIds((prev) => ({ ...prev, [questionKey]: res.attempt!.id }));
+      if (res.persisted) {
+        lastCloudSavedRef.current[questionKey] = drafts[questionKey];
       }
+      // Once graded, unbind attempt_id so subsequent re-grades create a new attempt record
+      setAttemptIds((prev) => ({
+        ...prev,
+        [questionKey]:
+          res.attempt?.status === "draft" ? res.attempt.id : undefined,
+      }));
       setGradingReports((prev) => ({
         ...prev,
-        [questionKey]: { report: res.grading, persisted: res.persisted },
+        [questionKey]: {
+          report: res.grading,
+          persisted: res.persisted,
+          essayText: text,
+        },
       }));
+      setRevealedAnswers((prev) => ({ ...prev, [questionKey]: true }));
+      setLeftTab("annotated");
       setRightTab("critique");
       void refreshAuth();
     } catch (err) {
@@ -530,10 +683,10 @@ export default function ExamSimulatorPage() {
       {/* Split-Pane Main Workspace */}
       <div className="mx-auto grid w-full max-w-[1600px] flex-1 grid-cols-1 gap-5 px-4 py-5 sm:px-6 lg:grid-cols-12">
         {/* LEFT PANE: Reference & Knowledge */}
-        <section className="flex flex-col overflow-hidden rounded-lg border border-[#E6E3DA] bg-white shadow-[0_1px_2px_rgba(15,41,66,0.03)] lg:col-span-6 lg:h-[calc(100vh-140px)]">
+        <section className="flex flex-col overflow-hidden rounded-lg border border-[#E6E3DA] bg-white shadow-[0_1px_2px_rgba(15,41,66,0.03)] lg:col-span-6 lg:h-[calc(100vh-148px)]">
           {/* Left Pane Tabs */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6E3DA] bg-[#FAF9F5] px-4 py-2">
-            <div className="flex items-center gap-1">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E6E3DA] bg-[#FAF9F5] px-4 py-2">
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 onClick={() => setLeftTab("materials")}
@@ -570,6 +723,29 @@ export default function ExamSimulatorPage() {
                 <Sparkles className="h-3.5 w-3.5" />
                 參考答案與陷阱解析
               </button>
+              <button
+                type="button"
+                onClick={() => setLeftTab("annotated")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                  leftTab === "annotated"
+                    ? "bg-[#0F2942] text-white"
+                    : "text-[#525B65] hover:bg-[#EDEAE1] hover:text-[#0F2942]"
+                }`}
+              >
+                <PenLine className="h-3.5 w-3.5" />
+                作答逐段標註
+                {currentGrading && (
+                  <span
+                    className={`ml-0.5 rounded px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
+                      leftTab === "annotated"
+                        ? "bg-white/20 text-white"
+                        : "bg-[#E6E3DA] text-[#0F2942]"
+                    }`}
+                  >
+                    {currentGrading.report.paragraph_critiques.length}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
@@ -589,6 +765,118 @@ export default function ExamSimulatorPage() {
                   }))
                 }
               />
+            ) : leftTab === "annotated" ? (
+              currentGrading ? (
+                (() => {
+                  const submittedText =
+                    currentGrading.essayText || drafts[questionKey] || "";
+                  const paragraphs = submittedText
+                    .trim()
+                    .split(/\n+/)
+                    .map((p) => p.trim())
+                    .filter(Boolean);
+                  const critiqueMap = new Map(
+                    currentGrading.report.paragraph_critiques.map((c) => [
+                      c.paragraph_index,
+                      c,
+                    ])
+                  );
+
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#E6E3DA] bg-[#FAF9F5] px-4 py-3">
+                        <div>
+                          <h2 className="font-editorial text-sm font-bold text-[#0F2942]">
+                            已提交作答逐段標註（對照右側 AI 批改報告）
+                          </h2>
+                          <p className="mt-0.5 text-[11px] text-[#525B65]">
+                            共 {paragraphs.length} 段 · 依逐段診斷標示論述強項與改進位置
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+                          <span className="rounded-sm border border-[#A7F3D0] bg-[#ECFDF5] px-2 py-0.5 text-[#166534]">
+                            論述扎實
+                          </span>
+                          <span className="rounded-sm border border-[#FDE68A] bg-[#FFFBEB] px-2 py-0.5 text-[#B45309]">
+                            可再深化
+                          </span>
+                          <span className="rounded-sm border border-[#FECACA] bg-[#FEF2F2] px-2 py-0.5 text-[#B91C1C]">
+                            關鍵缺漏／偏誤
+                          </span>
+                        </div>
+                      </div>
+
+                      {paragraphs.length === 0 ? (
+                        <div className="rounded-md border border-dashed border-[#D5D0C3] bg-[#FAF9F5] p-6 text-center text-xs text-[#78808A]">
+                          暫無可標註的已提交作答段落。
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {paragraphs.map((paragraph, idx) => {
+                            const critique = critiqueMap.get(idx);
+                            const style = critique
+                              ? getRatingStyle(critique.rating)
+                              : null;
+                            return (
+                              <article
+                                key={`ann-p-${idx}`}
+                                className={`rounded-md border border-[#E6E3DA] border-l-4 ${
+                                  style ? style.borderClass : "border-l-[#D5D0C3]"
+                                } bg-white p-4 shadow-[0_1px_2px_rgba(15,41,66,0.03)]`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-mono text-xs font-bold text-[#0F2942] tabular-nums">
+                                    第 {idx + 1} 段
+                                  </span>
+                                  {style ? (
+                                    <span
+                                      className={`rounded-sm border px-2 py-0.5 text-[11px] font-semibold ${style.badgeClass}`}
+                                    >
+                                      {style.labelZh}
+                                    </span>
+                                  ) : (
+                                    <span className="rounded-sm border border-[#E6E3DA] bg-[#FAF9F5] px-2 py-0.5 text-[11px] text-[#78808A]">
+                                      未單獨標註
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-2 whitespace-pre-line text-sm leading-7 text-[#1C232B]">
+                                  {paragraph}
+                                </p>
+                                {critique && (
+                                  <div className="mt-3 rounded border border-[#EDEAE1] bg-[#FAF9F5] px-3 py-2 text-xs leading-relaxed text-[#525B65]">
+                                    <span className="font-semibold text-[#0F2942]">
+                                      標註重點：
+                                    </span>
+                                    {critique.diagnosis}
+                                  </div>
+                                )}
+                              </article>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="flex h-full flex-col items-center justify-center py-12 text-center">
+                  <PenLine className="h-9 w-9 text-[#B8B2A3]" />
+                  <h3 className="mt-3 font-editorial text-base font-bold text-[#0F2942]">
+                    尚未有本題的作答逐段標註
+                  </h3>
+                  <p className="mt-1 max-w-sm text-xs leading-relaxed text-[#525B65]">
+                    提交右側作答進行 AI 逐段批改後，系統會自動在此以綠、琥珀、紅三色左框標註你已提交的完整段落，方便對照改寫。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setLeftTab("materials")}
+                    className="mt-4 rounded-md bg-[#0F2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#163B5E]"
+                  >
+                    返回試題與材料
+                  </button>
+                </div>
+              )
             ) : questionKey === "cn" ? (
               /* CHINESE POLICY QUESTION (Q1) */
               <div className="space-y-5">
@@ -643,30 +931,33 @@ export default function ExamSimulatorPage() {
                         背景資料出處 ({cnQ.real_sources.length})
                       </div>
                       <ul className="mt-1.5 space-y-1 text-xs">
-                        {cnQ.real_sources.map((src, i) => (
-                          <li
-                            key={`cnsrc-${i}`}
-                            className="flex flex-wrap items-center justify-between gap-2"
-                          >
-                            {src.url ? (
-                              <a
-                                href={src.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-[#0F2942] hover:underline"
-                              >
-                                <span>{src.title}</span>
-                                <ExternalLink className="h-3 w-3 opacity-70" />
-                              </a>
-                            ) : (
-                              <span className="text-[#1C232B]">{src.title}</span>
-                            )}
-                            <span className="text-[11px] text-[#78808A] tabular-nums">
-                              {src.publisher}
-                              {src.published_date ? ` · ${src.published_date}` : ""}
-                            </span>
-                          </li>
-                        ))}
+                        {cnQ.real_sources.map((src, i) => {
+                          const safeHref = safeExternalUrl(src.url);
+                          return (
+                            <li
+                              key={`cnsrc-${i}`}
+                              className="flex flex-wrap items-center justify-between gap-2"
+                            >
+                              {safeHref ? (
+                                <a
+                                  href={safeHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[#0F2942] hover:underline"
+                                >
+                                  <span>{src.title}</span>
+                                  <ExternalLink className="h-3 w-3 opacity-70" />
+                                </a>
+                              ) : (
+                                <span className="text-[#1C232B]">{src.title}</span>
+                              )}
+                              <span className="text-[11px] text-[#78808A] tabular-nums">
+                                {src.publisher}
+                                {src.published_date ? ` · ${src.published_date}` : ""}
+                              </span>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </div>
                   )}
@@ -705,17 +996,20 @@ export default function ExamSimulatorPage() {
                     {cnQ.proposal_summary}
                   </p>
                   <div className="mt-3 space-y-2 border-t border-[#E6E3DA] pt-3">
-                    {cnQ.sub_tasks.map((task, idx) => (
-                      <div
-                        key={`subtask-${idx}`}
-                        className="flex items-start gap-2 text-sm leading-relaxed text-[#0F2942]"
-                      >
-                        <span className="font-mono text-xs font-bold">
-                          ({String.fromCharCode(97 + idx)})
-                        </span>
-                        <span className="font-medium">{task}</span>
-                      </div>
-                    ))}
+                    {cnQ.sub_tasks.map((task, idx) => {
+                      const cleanTask = task.replace(/^\([a-zA-Z0-9]+\)\s*/, "");
+                      return (
+                        <div
+                          key={`subtask-${idx}`}
+                          className="flex items-start gap-2 text-sm leading-relaxed text-[#0F2942]"
+                        >
+                          <span className="font-mono text-xs font-bold">
+                            ({String.fromCharCode(97 + idx)})
+                          </span>
+                          <span className="font-medium">{cleanTask}</span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </section>
               </div>
@@ -842,30 +1136,33 @@ export default function ExamSimulatorPage() {
                       Policy Context References ({enQ.real_sources.length})
                     </div>
                     <ul className="mt-1.5 space-y-1 text-xs">
-                      {enQ.real_sources.map((src, i) => (
-                        <li
-                          key={`ensrc-${i}`}
-                          className="flex flex-wrap items-center justify-between gap-2"
-                        >
-                          {src.url ? (
-                            <a
-                              href={src.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-[#0F2942] hover:underline"
-                            >
+                      {enQ.real_sources.map((src, i) => {
+                        const safeHref = safeExternalUrl(src.url);
+                        return (
+                          <li
+                            key={`ensrc-${i}`}
+                            className="flex flex-wrap items-center justify-between gap-2"
+                          >
+                            {safeHref ? (
+                              <a
+                                href={safeHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[#0F2942] hover:underline"
+                              >
+                                <span>{src.title}</span>
+                                <ExternalLink className="h-3 w-3 opacity-70" />
+                              </a>
+                            ) : (
                               <span>{src.title}</span>
-                              <ExternalLink className="h-3 w-3 opacity-70" />
-                            </a>
-                          ) : (
-                            <span>{src.title}</span>
-                          )}
-                          <span className="text-[11px] text-[#78808A]">
-                            {src.publisher}
-                            {src.published_date ? ` · ${src.published_date}` : ""}
-                          </span>
-                        </li>
-                      ))}
+                            )}
+                            <span className="text-[11px] text-[#78808A]">
+                              {src.publisher}
+                              {src.published_date ? ` · ${src.published_date}` : ""}
+                            </span>
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}
@@ -875,9 +1172,9 @@ export default function ExamSimulatorPage() {
         </section>
 
         {/* RIGHT PANE: Writing Desk & AI Critique */}
-        <section className="flex flex-col overflow-hidden rounded-lg border border-[#E6E3DA] bg-white shadow-[0_1px_2px_rgba(15,41,66,0.03)] lg:col-span-6 lg:h-[calc(100vh-140px)]">
+        <section className="flex flex-col overflow-hidden rounded-lg border border-[#E6E3DA] bg-white shadow-[0_1px_2px_rgba(15,41,66,0.03)] lg:col-span-6 lg:h-[calc(100vh-148px)]">
           {/* Right Pane Tabs */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6E3DA] bg-[#FAF9F5] px-4 py-2">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E6E3DA] bg-[#FAF9F5] px-4 py-2">
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -999,7 +1296,7 @@ export default function ExamSimulatorPage() {
                       ✓ {saveFeedback}
                     </span>
                   ) : authenticated ? (
-                    <span>草稿已即時本地備份，點擊儲存即可同步雲端</span>
+                    <span>草稿已即時本地備份，停止輸入約 3.5 秒自動同步雲端</span>
                   ) : (
                     <span>訪客草稿已自動暫存於瀏覽器本地</span>
                   )}

@@ -1,7 +1,8 @@
-"""Password hashing (Argon2id) and JWT HttpOnly cookie helpers."""
+"""Password hashing (Argon2id with async thread offload) and JWT HttpOnly cookie helpers."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -14,9 +15,12 @@ from app.config import Settings, get_settings
 
 ACCESS_COOKIE_NAME = "openexam_access_token"
 REFRESH_COOKIE_NAME = "openexam_refresh_token"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
 JWT_ALGORITHM = "HS256"
 
 _password_hasher = PasswordHasher()
+# Precomputed dummy Argon2id hash for constant-time missing-user login verification.
+_DUMMY_PASSWORD_HASH = _password_hasher.hash("openexam-dummy-constant-time-guard-secret")
 
 
 def hash_password(password: str) -> str:
@@ -32,6 +36,21 @@ def verify_password(password_hash: str, password: str) -> bool:
         return _password_hasher.verify(password_hash, password)
     except (VerifyMismatchError, InvalidHashError, VerificationError):
         return False
+
+
+async def hash_password_async(password: str) -> str:
+    """Run Argon2id password hashing off the async event loop."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password_hash: str, password: str) -> bool:
+    """Run Argon2id password verification off the async event loop."""
+    return await asyncio.to_thread(verify_password, password_hash, password)
+
+
+async def verify_dummy_password_async(password: str) -> None:
+    """Burn equivalent Argon2id verification time when a login email does not exist."""
+    await asyncio.to_thread(verify_password, _DUMMY_PASSWORD_HASH, password or "dummy")
 
 
 def create_access_token(
@@ -96,7 +115,7 @@ def set_auth_cookies(
     role: str,
     settings: Settings | None = None,
 ) -> None:
-    """Attach HttpOnly access and refresh cookies to an HTTP response."""
+    """Attach HttpOnly access and scoped refresh cookies to an HTTP response."""
     cfg = settings or get_settings()
     access_token = create_access_token(user_id=user_id, role=role, settings=cfg)
     refresh_token = create_refresh_token(user_id=user_id, role=role, settings=cfg)
@@ -117,7 +136,7 @@ def set_auth_cookies(
         secure=cfg.cookie_secure,
         samesite=cfg.cookie_samesite,
         max_age=cfg.refresh_token_expire_days * 24 * 60 * 60,
-        path="/",
+        path=REFRESH_COOKIE_PATH,
     )
 
 
@@ -125,13 +144,19 @@ def clear_auth_cookies(
     response: Response,
     settings: Settings | None = None,
 ) -> None:
-    """Clear HttpOnly access and refresh cookies."""
+    """Clear HttpOnly access and scoped refresh cookies."""
     cfg = settings or get_settings()
-    for cookie_name in (ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME):
-        response.delete_cookie(
-            key=cookie_name,
-            httponly=True,
-            secure=cfg.cookie_secure,
-            samesite=cfg.cookie_samesite,
-            path="/",
-        )
+    response.delete_cookie(
+        key=ACCESS_COOKIE_NAME,
+        httponly=True,
+        secure=cfg.cookie_secure,
+        samesite=cfg.cookie_samesite,
+        path="/",
+    )
+    response.delete_cookie(
+        key=REFRESH_COOKIE_NAME,
+        httponly=True,
+        secure=cfg.cookie_secure,
+        samesite=cfg.cookie_samesite,
+        path=REFRESH_COOKIE_PATH,
+    )

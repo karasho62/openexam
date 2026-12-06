@@ -6,12 +6,13 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import String, cast, or_, select
+from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from app.auth.byok import BYOKConfig, get_byok_config
 from app.auth.dependencies import get_optional_user
-from app.auth.quota import check_llm_access_and_quota
+from app.auth.quota import release_quota_slot, reserve_quota_slot
 from app.config import get_settings
 from app.db.base import get_db
 from app.db.models import ExamPaper, PipelineJob, PolicyCluster, User, utcnow
@@ -22,6 +23,15 @@ from app.pipeline.orchestrator import PaperVerificationError, generate_single_pa
 from app.routers.serializers import serialize_paper_detail, serialize_paper_summary
 
 router = APIRouter(prefix="/papers", tags=["papers"])
+
+
+def can_access_paper(paper: ExamPaper, user: User | None) -> bool:
+    """Enforce unpublished-paper isolation: only admins or the creator may access drafts."""
+    if paper.is_published:
+        return True
+    if user is None:
+        return False
+    return user.role == "admin" or paper.created_by == user.id
 
 
 class GeneratePaperRequest(BaseModel):
@@ -58,19 +68,25 @@ async def list_papers(
         )
 
     if tension and tension.strip():
-        t_clean = tension.strip()
-        conditions.append(cast(ExamPaper.tension_archetypes_json, String).ilike(f'%"{t_clean}"%'))
+        t_clean = tension.strip().replace('"', "").replace("%", "").replace("_", "")
+        if t_clean:
+            conditions.append(
+                cast(ExamPaper.tension_archetypes_json, String).ilike(f'%"{t_clean}"%')
+            )
 
-    stmt = select(ExamPaper).where(*conditions).order_by(ExamPaper.created_at.desc(), ExamPaper.id.desc())
-    all_rows = list((await db.execute(stmt)).scalars().all())
+    total = int(
+        (await db.execute(select(func.count(ExamPaper.id)).where(*conditions))).scalar_one() or 0
+    )
 
-    # Exact JSON membership check for tension to guarantee precision across SQLite/Postgres
-    if tension and tension.strip():
-        t_clean = tension.strip()
-        all_rows = [p for p in all_rows if t_clean in (p.tension_archetypes_json or [])]
-
-    total = len(all_rows)
-    page_rows = all_rows[offset : offset + limit]
+    stmt = (
+        select(ExamPaper)
+        .options(defer(ExamPaper.paper_json), defer(ExamPaper.answer_key_json))
+        .where(*conditions)
+        .order_by(ExamPaper.created_at.desc(), ExamPaper.id.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    page_rows = list((await db.execute(stmt)).scalars().all())
     return {
         "items": [serialize_paper_summary(p) for p in page_rows],
         "total": total,
@@ -80,12 +96,13 @@ async def list_papers(
 @router.get("/{paper_id}")
 async def get_paper(
     paper_id: int,
+    user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     paper = (
         await db.execute(select(ExamPaper).where(ExamPaper.id == paper_id))
     ).scalar_one_or_none()
-    if paper is None:
+    if paper is None or not can_access_paper(paper, user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam paper not found.")
     return await serialize_paper_detail(db, paper)
 
@@ -94,12 +111,13 @@ async def get_paper(
 async def export_paper_pdf(
     paper_id: int,
     include_answers: bool = Query(default=False),
+    user: User | None = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     paper = (
         await db.execute(select(ExamPaper).where(ExamPaper.id == paper_id))
     ).scalar_one_or_none()
-    if paper is None:
+    if paper is None or not can_access_paper(paper, user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam paper not found.")
 
     try:
@@ -138,6 +156,18 @@ async def export_paper_pdf(
     )
 
 
+async def _mark_job_failed(db: AsyncSession, job_id: int, error_message: str) -> None:
+    await db.rollback()
+    failed_job = (
+        await db.execute(select(PipelineJob).where(PipelineJob.id == job_id))
+    ).scalar_one_or_none()
+    if failed_job is not None:
+        failed_job.status = "failed"
+        failed_job.error_message = error_message[:1000]
+        failed_job.finished_at = utcnow()
+        await db.commit()
+
+
 @router.post("/generate", status_code=status.HTTP_201_CREATED)
 async def generate_paper(
     payload: GeneratePaperRequest,
@@ -145,8 +175,6 @@ async def generate_paper(
     byok: BYOKConfig | None = Depends(get_byok_config),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await check_llm_access_and_quota(db, user=user, byok=byok, action="generate")
-
     try:
         pack = registry.get(payload.pack_id)
     except KeyError as exc:
@@ -167,62 +195,87 @@ async def generate_paper(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Policy cluster not found.",
             )
-
-    job = PipelineJob(
-        job_type="manual_generate",
-        pack_id=payload.pack_id,
-        status="running",
-        progress_json={
-            "phase": "generating",
-            "difficulty_mode": payload.difficulty_mode,
-            "is_byok": byok is not None,
-        },
-        result_paper_ids_json=[],
-        triggered_by=user.id if user is not None else None,
-    )
-    db.add(job)
-    await db.commit()
-    await db.refresh(job)
-
-    llm_router = LLMRouter(db)
-    try:
-        paper = await generate_single_paper(
-            db=db,
-            pack=pack,
-            llm_router=llm_router,
-            difficulty_mode=payload.difficulty_mode,
-            cluster=cluster,
-            custom_topic=payload.custom_topic,
-            custom_context=payload.custom_context,
-            byok=byok,
-            user_id=user.id if user is not None else None,
-            job_id=job.id,
+    elif not (payload.custom_topic and payload.custom_topic.strip()):
+        # Auto-select the highest-scoring 'ready' (or newest) PolicyCluster for this pack.
+        auto_stmt = (
+            select(PolicyCluster)
+            .where(PolicyCluster.pack_id == payload.pack_id)
+            .order_by(
+                case((PolicyCluster.status == "ready", 0), else_=1),
+                PolicyCluster.score.desc(),
+                PolicyCluster.cluster_date.desc(),
+                PolicyCluster.id.desc(),
+            )
+            .limit(1)
         )
-        job.status = "completed"
-        job.result_paper_ids_json = [paper.id]
-        job.progress_json = {**job.progress_json, "phase": "completed"}
-        job.finished_at = utcnow()
+        cluster = (await db.execute(auto_stmt)).scalar_one_or_none()
+
+    reservation = await reserve_quota_slot(db, user=user, byok=byok, action="generate")
+    try:
+        job = PipelineJob(
+            job_type="generate_paper",
+            pack_id=payload.pack_id,
+            status="running",
+            progress_json={
+                "phase": "generating",
+                "difficulty_mode": payload.difficulty_mode,
+                "is_byok": byok is not None,
+            },
+            result_paper_ids_json=[],
+            triggered_by=user.id if user is not None else None,
+        )
+        db.add(job)
         await db.commit()
-    except PaperVerificationError as exc:
-        job.status = "failed"
-        job.error_message = str(exc)[:1000]
-        job.finished_at = utcnow()
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
-        ) from exc
-    except LLMProviderError as exc:
-        job.status = "failed"
-        job.error_message = str(exc)[:1000]
-        job.finished_at = utcnow()
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"LLM provider error: {exc}",
-        ) from exc
+        await db.refresh(job)
+        job_id = job.id
+
+        is_guest_byok = user is None and byok is not None
+        llm_router = LLMRouter(db)
+        try:
+            paper = await generate_single_paper(
+                db=db,
+                pack=pack,
+                llm_router=llm_router,
+                difficulty_mode=payload.difficulty_mode,
+                cluster=cluster,
+                custom_topic=payload.custom_topic,
+                custom_context=payload.custom_context,
+                byok=byok,
+                user_id=user.id if user is not None else None,
+                job_id=job_id,
+                is_published=not is_guest_byok,
+                mark_clusters_used=not is_guest_byok,
+            )
+            job = (
+                await db.execute(select(PipelineJob).where(PipelineJob.id == job_id))
+            ).scalar_one()
+            job.status = "succeeded"
+            job.result_paper_ids_json = [paper.id]
+            job.progress_json = {**job.progress_json, "phase": "succeeded"}
+            job.finished_at = utcnow()
+            await db.commit()
+        except PaperVerificationError as exc:
+            await _mark_job_failed(db, job_id, str(exc))
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+        except LLMProviderError as exc:
+            await _mark_job_failed(db, job_id, str(exc))
+            is_admin = user is not None and user.role == "admin"
+            detail = (
+                f"LLM provider error: {exc}"
+                if is_admin
+                else "Upstream LLM provider request failed. Verify your provider credentials and try again."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=detail,
+            ) from exc
+    finally:
+        await release_quota_slot(db, reservation)
 
     return {
         "paper": await serialize_paper_detail(db, paper),
-        "job_id": job.id,
+        "job_id": job_id,
     }

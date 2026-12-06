@@ -13,12 +13,13 @@ from sqlalchemy.orm import selectinload
 
 from app.auth.byok import BYOKConfig, get_byok_config
 from app.auth.dependencies import get_current_user, get_optional_user
-from app.auth.quota import check_llm_access_and_quota, get_user_quota_status
+from app.auth.quota import get_user_quota_status, release_quota_slot, reserve_quota_slot
 from app.db.base import get_db
 from app.db.models import ExamAttempt, ExamPaper, User
 from app.llm.router import LLMRouter
 from app.llm.types import LLMProviderError
 from app.packs.registry import registry
+from app.routers.papers import can_access_paper
 from app.routers.serializers import serialize_attempt
 from app.services.grading_service import compute_word_count, grade_essay
 
@@ -69,7 +70,7 @@ async def save_draft(
     paper = (
         await db.execute(select(ExamPaper).where(ExamPaper.id == payload.paper_id))
     ).scalar_one_or_none()
-    if paper is None:
+    if paper is None or not can_access_paper(paper, user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam paper not found.")
 
     existing_stmt = (
@@ -118,12 +119,10 @@ async def grade_attempt(
     byok: BYOKConfig | None = Depends(get_byok_config),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await check_llm_access_and_quota(db, user=user, byok=byok, action="grade")
-
     paper = (
         await db.execute(select(ExamPaper).where(ExamPaper.id == payload.paper_id))
     ).scalar_one_or_none()
-    if paper is None:
+    if paper is None or not can_access_paper(paper, user):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam paper not found.")
 
     try:
@@ -134,29 +133,40 @@ async def grade_attempt(
             detail=f"Unknown exam pack: {paper.pack_id}",
         ) from exc
 
-    llm_router = LLMRouter(db)
+    reservation = await reserve_quota_slot(db, user=user, byok=byok, action="grade")
     try:
-        attempt, report, persisted = await grade_essay(
-            db=db,
-            pack=pack,
-            llm_router=llm_router,
-            paper=paper,
-            question_key=payload.question_key,
-            essay_text=payload.essay_text,
-            elapsed_seconds=payload.elapsed_seconds,
-            user=user,
-            attempt_id=payload.attempt_id,
-            byok=byok,
-        )
-    except LLMProviderError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"LLM grading failed: {exc}",
-        ) from exc
+        llm_router = LLMRouter(db)
+        try:
+            attempt, report, persisted = await grade_essay(
+                db=db,
+                pack=pack,
+                llm_router=llm_router,
+                paper=paper,
+                question_key=payload.question_key,
+                essay_text=payload.essay_text,
+                elapsed_seconds=payload.elapsed_seconds,
+                user=user,
+                attempt_id=payload.attempt_id,
+                byok=byok,
+            )
+        except LLMProviderError as exc:
+            is_admin = user is not None and user.role == "admin"
+            detail = (
+                f"LLM grading failed: {exc}"
+                if is_admin
+                else "Upstream LLM grading request failed. Verify your provider credentials and try again."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=detail,
+            ) from exc
+    finally:
+        await release_quota_slot(db, reservation)
 
+    grading_out = report.model_dump() if isinstance(report, BaseModel) else report
     return {
         "attempt": serialize_attempt(attempt, paper=paper) if attempt is not None else None,
-        "grading": report.model_dump(),
+        "grading": grading_out,
         "persisted": persisted,
     }
 

@@ -60,7 +60,7 @@ export const TIMER_PRESETS: Record<TimerPresetId, TimerPreset> = {
   },
   eo_60_60_20_20_20: {
     id: "eo_60_60_20_20_20",
-    nameZh: "60/60/20/20/20 EO Classroom 策略",
+    nameZh: "60/60/20/20/20 分段審題策略",
     shortLabel: "60/60/20/20/20",
     descriptionZh: "審題大綱 20m → 中文 60m → 英文審題 20m → 英文 60m → 校對補漏 20m",
     phases: [
@@ -484,3 +484,43 @@ export const LLM_STAGE_LABELS: Record<
     descZh: "六維評分、EO 寫作檢核與紅筆逐段改寫",
   },
 };
+
+export const RUBRIC_DIMENSION_LABELS: Record<string, string> = {
+  issue_framing_stance: "問題界定與條件式立場清晰度 · Problem Framing & Stance",
+  task_coverage_framing: "審題覆蓋與問題界定 · Task Coverage & Framing",
+  stance_tradeoff_clarity: "立場清晰度與政策權衡 · Stance & Trade-off Clarity",
+  quantitative_denominator_accuracy:
+    "數據解讀與分母口徑準確度 · Quantitative & Denominator Accuracy",
+  multi_stakeholder_steelmanning:
+    "多方持份者權衡與反方剖析 · Multi-Stakeholder Steelmanning",
+  statutory_fiscal_feasibility:
+    "法定權限、財政及執行可行性 · Statutory & Fiscal Feasibility",
+  distinct_recommendations:
+    "建議方案互補性與落地細節 · Distinctness & Concrete Design",
+  evidence_boundaries: "證據邊界（不編造數據） · Evidence Boundaries",
+  civil_service_prose_structure:
+    "篇章結構與政務公文語體 · Structure & Civil-Service Register",
+};
+
+export function getRubricDimensionLabel(dimensionIdOrName: string): string {
+  return RUBRIC_DIMENSION_LABELS[dimensionIdOrName] ?? dimensionIdOrName;
+}
+
+/**
+ * Validates that a URL uses an explicit http: or https: scheme.
+ * Returns the normalized URL string if safe, or null for javascript:, data:, or malformed inputs.
+ */
+export function safeExternalUrl(url?: string | null): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

@@ -6,6 +6,7 @@ import copy
 
 import pytest
 
+from app.packs import register_builtin_packs, registry
 from app.packs.hk_jre.mock_fixtures import (
     get_mock_answer_key,
     get_mock_blueprint,
@@ -41,7 +42,6 @@ from app.packs.hk_jre.verifier import (
     safe_eval_arithmetic,
     verify_jre_paper,
 )
-from app.packs.registry import register_builtin_packs, registry
 
 
 class TestSourcesAndTaxonomy:
@@ -404,7 +404,166 @@ class TestPromptsFixturesAndPackContract:
         register_builtin_packs()
         pack = registry.get("hk-jre")
         assert isinstance(pack, HKJREPack)
+        assert pack.code_token == "JRE"
         meta = pack.get_metadata()
         assert meta.pack_id == "hk-jre"
         assert len(meta.taxonomy) == 6
         assert len(pack.get_default_sources()) == 17
+
+    def test_core_modules_have_zero_hk_jre_coupling(self) -> None:
+        from pathlib import Path
+
+        app_dir = Path(__file__).resolve().parents[1] / "app"
+        for rel_path in (
+            "packs/registry.py",
+            "pipeline/orchestrator.py",
+            "services/grading_service.py",
+            "llm/providers.py",
+            "crawler/clusterer.py",
+            "bootstrap.py",
+        ):
+            src = (app_dir / rel_path).read_text(encoding="utf-8")
+            assert "hk_jre" not in src, f"{rel_path} must not reference hk_jre"
+            assert "hk-jre" not in src, f"{rel_path} must not hardcode hk-jre"
+
+    def test_rubric_dimensions_and_eo_guardrails_aligned_with_spec(self) -> None:
+        from app.packs.hk_jre.taxonomy import EO_GUARDRAILS, RUBRIC_DIMENSIONS
+
+        dim_ids = [d["dimension_id"] for d in RUBRIC_DIMENSIONS]
+        assert len(dim_ids) == 6
+        assert "evidence_boundaries" in dim_ids
+        assert len(EO_GUARDRAILS) == 4
+        guard_text = " ".join(
+            f"{g['check_name']} {g['description']}" for g in EO_GUARDRAILS
+        ).lower()
+        assert "five-layer" in guard_text or "5-layer" in guard_text
+        assert "existing policy" in guard_text or "attack" in guard_text
+
+
+class TestMathGateHardeningAndAnswerKeyVerification:
+    def test_math_assertion_rejects_huge_tolerance_and_non_finite(self) -> None:
+        from pydantic import ValidationError
+
+        from app.packs.hk_jre.schemas import MathAssertion
+
+        with pytest.raises(ValidationError):
+            MathAssertion(assertion_id="bad_tol", description="x", expression="1+1", expected=2.0, tolerance=1e9)
+        with pytest.raises(ValidationError):
+            MathAssertion(assertion_id="neg_tol", description="x", expression="1+1", expected=2.0, tolerance=-0.1)
+        with pytest.raises(ValidationError):
+            MathAssertion(assertion_id="nan_exp", description="x", expression="1+1", expected=float("nan"))
+        with pytest.raises(ValidationError):
+            MathAssertion(assertion_id="inf_exp", description="x", expression="1+1", expected=float("inf"))
+
+    def test_safe_eval_arithmetic_enforces_length_nodes_depth_and_overflow_bounds(self) -> None:
+        # Exceeds 512 chars
+        with pytest.raises(ValueError):
+            safe_eval_arithmetic("1 + " * 200 + "1")
+        # Exceeds 128 AST nodes (even within 512 chars)
+        with pytest.raises(ValueError):
+            safe_eval_arithmetic("+".join(["1"] * 90))
+        # Exceeds recursion depth 32
+        nested = "(" * 40 + "1" + ")" * 40
+        with pytest.raises(ValueError):
+            safe_eval_arithmetic(nested)
+        # Overflow to inf
+        with pytest.raises(ValueError):
+            safe_eval_arithmetic("1e308 * 10")
+        # round() overflow / extreme ndigits
+        with pytest.raises(ValueError):
+            safe_eval_arithmetic("round(1e308, -1000)")
+
+    def test_small_table_sum_rejects_half_unit_error_above_half_percent(self) -> None:
+        paper = copy.deepcopy(get_mock_paper(difficulty_mode="realistic", variant=0))
+        # Inject a small-scale table: rows sum to 7.5, reported total is 8.0 (diff=0.5, 6.25% >> 0.5%)
+        paper["chinese_question"]["fictional_tables"].append(
+            {
+                "table_id": "small_sum_test",
+                "title": "小型預算摘要（虛構練習數據）",
+                "is_fictional": True,
+                "unit_note": "十億元",
+                "columns": ["項目", "金額"],
+                "rows": [["甲", 3.5], ["乙", 4.0], ["合計", 8.0]],
+                "sum_check_columns": [1],
+                "total_row_index": 2,
+                "ratio_checks": [],
+            }
+        )
+        report = verify_jre_paper(paper, difficulty_mode="realistic")
+        assert report.passed is False
+        assert any("small_sum_test" in err for err in report.errors)
+
+    def test_ratio_check_tolerance_clamped_to_one(self) -> None:
+        paper = copy.deepcopy(get_mock_paper(difficulty_mode="realistic", variant=0))
+        tbl = paper["english_question"]["data_files"][1]["tables"][0]
+        # Corrupt row 0 ratio by 5.0% and try to smuggle tolerance=999
+        tbl["rows"][0][5] = "88.8%"
+        tbl["ratio_checks"][0]["tolerance"] = 999.0
+        report = verify_jre_paper(paper, difficulty_mode="realistic")
+        assert report.passed is False
+        assert any("ratio" in err.lower() for err in report.errors)
+
+    def test_simplified_chinese_detected_inside_tables_and_planted_traps(self) -> None:
+        paper = copy.deepcopy(get_mock_paper(difficulty_mode="realistic", variant=0))
+        paper["chinese_question"]["fictional_tables"][0]["rows"][0][0] = "甲级写字楼数据"
+        report = verify_jre_paper(paper, difficulty_mode="realistic")
+        assert report.passed is False
+        assert any("simplified" in err.lower() or "traditional" in err.lower() for err in report.errors)
+
+        paper2 = copy.deepcopy(get_mock_paper(difficulty_mode="realistic", variant=0))
+        paper2["chinese_question"]["planted_traps"][0]["common_mistake"] += " 这是一个错误"
+        report2 = verify_jre_paper(paper2, difficulty_mode="realistic")
+        assert report2.passed is False
+        assert any("simplified" in err.lower() or "traditional" in err.lower() for err in report2.errors)
+
+    def test_en_realistic_requires_at_least_one_fictional_data_file_with_tables(self) -> None:
+        paper = copy.deepcopy(get_mock_paper(difficulty_mode="realistic", variant=0))
+        for df in paper["english_question"]["data_files"]:
+            df["is_fictional"] = False
+            for tbl in df["tables"]:
+                tbl["is_fictional"] = False
+        report = verify_jre_paper(paper, difficulty_mode="realistic")
+        assert report.passed is False
+        assert any("fictional" in err.lower() for err in report.errors)
+
+    def test_verify_jre_answer_key_checks_every_planted_trap_resolution(self) -> None:
+        from app.packs.hk_jre.verifier import verify_jre_answer_key
+
+        for variant in (0, 1):
+            paper = get_mock_paper(difficulty_mode="realistic", variant=variant)
+            ak = get_mock_answer_key(difficulty_mode="realistic", paper_json=paper)
+            ok_report = verify_jre_answer_key(paper, ak)
+            assert ok_report.passed is True, f"Variant {variant} errors: {ok_report.errors}"
+
+            # Drop one CN trap resolution -> must fail
+            ak_missing_cn = copy.deepcopy(ak)
+            ak_missing_cn["chinese_key"]["trap_resolutions"] = ak_missing_cn["chinese_key"][
+                "trap_resolutions"
+            ][1:]
+            fail_cn = verify_jre_answer_key(paper, ak_missing_cn)
+            assert fail_cn.passed is False
+            assert any("trap" in err.lower() for err in fail_cn.errors)
+
+            # Blank out one EN trap resolution text -> must fail
+            ak_empty_en = copy.deepcopy(ak)
+            ak_empty_en["english_key"]["trap_resolutions"][0]["resolution"] = "   "
+            fail_en = verify_jre_answer_key(paper, ak_empty_en)
+            assert fail_en.passed is False
+            assert any("trap" in err.lower() for err in fail_en.errors)
+
+    def test_cluster_and_blueprint_pydantic_models_validate_mock_outputs(self) -> None:
+        from app.packs.hk_jre.schemas import ClusterListPayload, PaperBlueprintPayload
+
+        clusters = get_mock_clusters([], as_of_date="2026-12-06")
+        parsed_c = ClusterListPayload.model_validate(clusters)
+        assert len(parsed_c.clusters) == 4
+
+        bp = get_mock_blueprint(
+            cn_topic=clusters["clusters"][0],
+            en_topic=clusters["clusters"][1],
+            difficulty_mode="realistic",
+            as_of_date="2026-12-06",
+        )
+        parsed_bp = PaperBlueprintPayload.model_validate(bp)
+        assert parsed_bp.difficulty_mode == "realistic"
+

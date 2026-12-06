@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -45,6 +45,7 @@ from app.routers.serializers import (
     serialize_usage_log,
     serialize_user,
 )
+from app.security_net import validate_model_name, validate_outbound_url
 
 router = APIRouter(
     prefix="/admin",
@@ -144,6 +145,16 @@ class UpdateUserRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _validate_source_url_or_400(raw_url: str) -> str:
+    try:
+        return validate_outbound_url(raw_url, require_https=False, allow_private=False)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid news source URL: {exc}",
+        ) from exc
+
+
 @router.get("/sources")
 async def list_sources(
     pack_id: str = Query(default="hk-jre"),
@@ -163,10 +174,11 @@ async def create_source(
     payload: CreateNewsSourceRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    safe_url = _validate_source_url_or_400(payload.url)
     source = NewsSource(
         pack_id=payload.pack_id,
         name=payload.name.strip(),
-        url=payload.url.strip(),
+        url=safe_url,
         source_type=payload.source_type,
         language=payload.language,
         category=payload.category,
@@ -200,7 +212,7 @@ async def update_source(
     if payload.name is not None:
         source.name = payload.name.strip()
     if payload.url is not None:
-        source.url = payload.url.strip()
+        source.url = _validate_source_url_or_400(payload.url)
     if payload.source_type is not None:
         source.source_type = payload.source_type
     if payload.language is not None:
@@ -252,7 +264,7 @@ async def trigger_crawl(
         ) from exc
 
     job = PipelineJob(
-        job_type="crawl",
+        job_type="daily_crawl",
         pack_id=payload.pack_id,
         status="running",
         progress_json={"phase": "crawling", "cluster": payload.cluster},
@@ -262,6 +274,7 @@ async def trigger_crawl(
     db.add(job)
     await db.commit()
     await db.refresh(job)
+    job_id = job.id
 
     try:
         crawl_res = await crawl_pack_sources(db, pack_id=payload.pack_id)
@@ -274,13 +287,16 @@ async def trigger_crawl(
                 pack=pack,
                 llm_router=llm_router,
                 user_id=admin.id,
-                job_id=job.id,
+                job_id=job_id,
             )
             created_clusters = len(clusters)
 
-        job.status = "completed"
+        job = (
+            await db.execute(select(PipelineJob).where(PipelineJob.id == job_id))
+        ).scalar_one()
+        job.status = "succeeded"
         job.progress_json = {
-            "phase": "completed",
+            "phase": "succeeded",
             "fetched_articles": fetched,
             "created_clusters": created_clusters,
             "sources_checked": crawl_res.get("sources_checked", 0),
@@ -295,10 +311,15 @@ async def trigger_crawl(
             "created_clusters": created_clusters,
         }
     except Exception as exc:  # noqa: BLE001
-        job.status = "failed"
-        job.error_message = str(exc)[:1000]
-        job.finished_at = utcnow()
-        await db.commit()
+        await db.rollback()
+        failed_job = (
+            await db.execute(select(PipelineJob).where(PipelineJob.id == job_id))
+        ).scalar_one_or_none()
+        if failed_job is not None:
+            failed_job.status = "failed"
+            failed_job.error_message = str(exc)[:1000]
+            failed_job.finished_at = utcnow()
+            await db.commit()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Crawl pipeline failed: {str(exc)[:200]}",
@@ -315,6 +336,14 @@ async def get_scheduler(
     pack_id: str = Query(default="hk-jre"),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    try:
+        registry.get(pack_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown exam pack: {pack_id}",
+        ) from exc
+
     row = (
         await db.execute(
             select(SchedulerSettings).where(SchedulerSettings.pack_id == pack_id)
@@ -322,17 +351,16 @@ async def get_scheduler(
     ).scalar_one_or_none()
     if row is None:
         settings = get_settings()
-        row = SchedulerSettings(
-            pack_id=pack_id,
-            enabled=settings.scheduler_enabled,
-            cron_expr=settings.daily_crawl_cron,
-            timezone=settings.scheduler_timezone,
-            daily_paper_count=settings.default_daily_paper_count,
-            default_mode=settings.default_difficulty_mode,
-        )
-        db.add(row)
-        await db.commit()
-        await db.refresh(row)
+        return {
+            "id": None,
+            "pack_id": pack_id,
+            "enabled": settings.scheduler_enabled,
+            "cron_expr": settings.daily_crawl_cron,
+            "timezone": settings.scheduler_timezone,
+            "daily_paper_count": settings.default_daily_paper_count,
+            "default_mode": settings.default_difficulty_mode,
+            "updated_at": None,
+        }
     return serialize_scheduler_settings(row)
 
 
@@ -341,6 +369,14 @@ async def update_scheduler(
     payload: UpdateSchedulerRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    try:
+        registry.get(payload.pack_id)
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown exam pack: {payload.pack_id}",
+        ) from exc
+
     try:
         validate_cron_expr(payload.cron_expr, payload.timezone)
     except ValueError as exc:
@@ -547,12 +583,29 @@ async def test_llm_provider(
 
     api_key = ""
     if cfg.api_key_encrypted:
-        api_key = decrypt_secret(cfg.api_key_encrypted, settings=settings)
+        try:
+            api_key = decrypt_secret(cfg.api_key_encrypted, settings=settings)
+        except (InvalidToken, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    f"Failed to decrypt stored API key for provider '{cfg.name}'. "
+                    "Verify ENCRYPTION_KEY / SECRET_KEY configuration or re-save the key."
+                ),
+            ) from exc
 
     model_name = (
         (payload.model_name if payload and payload.model_name else None)
         or (cfg.models_json[0] if cfg.models_json else "mock-jre-v1")
     )
+    try:
+        model_name = validate_model_name(model_name)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
     try:
         adapter = build_provider(
             provider_type=cfg.provider_type,
@@ -591,6 +644,14 @@ async def update_llm_routing(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Invalid stage '{item.stage}'. Expected one of: {', '.join(VALID_STAGES)}.",
             )
+        try:
+            safe_model = validate_model_name(item.model_name)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
         prov = (
             await db.execute(
                 select(LLMProviderConfig).where(LLMProviderConfig.id == item.provider_id)
@@ -608,10 +669,14 @@ async def update_llm_routing(
             )
         ).scalar_one_or_none()
         if route is None:
-            route = LLMRoutingConfig(stage=item.stage, provider_id=item.provider_id, model_name=item.model_name)
+            route = LLMRoutingConfig(
+                stage=item.stage,
+                provider_id=item.provider_id,
+                model_name=safe_model,
+            )
             db.add(route)
         route.provider_id = item.provider_id
-        route.model_name = item.model_name.strip()
+        route.model_name = safe_model
         route.temperature = item.temperature
         route.max_tokens = item.max_tokens
 
@@ -625,41 +690,61 @@ async def get_llm_usage(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     since = datetime.now(UTC) - timedelta(days=days)
-    stmt = (
+
+    agg_stmt = (
+        select(
+            LLMUsageLog.stage,
+            func.count(LLMUsageLog.id).label("calls"),
+            func.coalesce(func.sum(LLMUsageLog.prompt_tokens), 0).label("prompt_tokens"),
+            func.coalesce(func.sum(LLMUsageLog.completion_tokens), 0).label("completion_tokens"),
+            func.coalesce(func.sum(LLMUsageLog.estimated_cost_usd), 0.0).label("cost_usd"),
+        )
+        .where(LLMUsageLog.created_at >= since)
+        .group_by(LLMUsageLog.stage)
+        .order_by(LLMUsageLog.stage.asc())
+    )
+    agg_rows = (await db.execute(agg_stmt)).all()
+
+    by_stage: list[dict[str, Any]] = []
+    total_calls = 0
+    total_prompt = 0
+    total_completion = 0
+    total_cost = 0.0
+
+    for row in agg_rows:
+        calls = int(row.calls or 0)
+        p_tok = int(row.prompt_tokens or 0)
+        c_tok = int(row.completion_tokens or 0)
+        cost = round(float(row.cost_usd or 0.0), 6)
+        total_calls += calls
+        total_prompt += p_tok
+        total_completion += c_tok
+        total_cost += cost
+        by_stage.append(
+            {
+                "stage": row.stage,
+                "calls": calls,
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "cost_usd": cost,
+            }
+        )
+
+    recent_stmt = (
         select(LLMUsageLog)
         .where(LLMUsageLog.created_at >= since)
         .order_by(LLMUsageLog.created_at.desc(), LLMUsageLog.id.desc())
+        .limit(50)
     )
-    logs = list((await db.execute(stmt)).scalars().all())
-
-    total_prompt = sum(log.prompt_tokens for log in logs)
-    total_completion = sum(log.completion_tokens for log in logs)
-    total_cost = round(sum(log.estimated_cost_usd for log in logs), 6)
-
-    stage_buckets: dict[str, dict[str, Any]] = defaultdict(
-        lambda: {
-            "stage": "",
-            "calls": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "cost_usd": 0.0,
-        }
-    )
-    for log in logs:
-        bucket = stage_buckets[log.stage]
-        bucket["stage"] = log.stage
-        bucket["calls"] += 1
-        bucket["prompt_tokens"] += log.prompt_tokens
-        bucket["completion_tokens"] += log.completion_tokens
-        bucket["cost_usd"] = round(bucket["cost_usd"] + log.estimated_cost_usd, 6)
+    recent_logs = list((await db.execute(recent_stmt)).scalars().all())
 
     return {
-        "total_calls": len(logs),
+        "total_calls": total_calls,
         "total_prompt_tokens": total_prompt,
         "total_completion_tokens": total_completion,
-        "total_cost_usd": total_cost,
-        "by_stage": list(stage_buckets.values()),
-        "recent_logs": [serialize_usage_log(log) for log in logs[:50]],
+        "total_cost_usd": round(total_cost, 6),
+        "by_stage": by_stage,
+        "recent_logs": [serialize_usage_log(log) for log in recent_logs],
     }
 
 
@@ -680,11 +765,50 @@ async def list_users(
 async def update_user(
     user_id: int,
     payload: UpdateUserRequest,
+    current_admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    if user.id == current_admin.id:
+        if payload.role is not None and payload.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Administrators cannot demote their own account.",
+            )
+        if payload.is_active is False:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Administrators cannot deactivate their own account.",
+            )
+
+    removing_active_admin = (
+        user.role == "admin"
+        and user.is_active
+        and (
+            (payload.role is not None and payload.role != "admin")
+            or payload.is_active is False
+        )
+    )
+    if removing_active_admin:
+        active_admin_count = int(
+            (
+                await db.execute(
+                    select(func.count(User.id)).where(
+                        User.role == "admin",
+                        User.is_active.is_(True),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        if active_admin_count <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot demote or deactivate the last active administrator.",
+            )
 
     if payload.role is not None:
         user.role = payload.role

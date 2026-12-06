@@ -537,6 +537,31 @@
   </style>
 </head>
 <body>
+  {% macro render_data_table(tbl, badge_html='') %}
+  <div class="table-wrap">
+    <div class="table-caption">{{ tbl.title }}{% if badge_html %} {{ badge_html | safe }}{% endif %}</div>
+    <table class="data-table">
+      <thead>
+        <tr>
+          {% for col in tbl.columns %}
+          <th>{{ col }}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in tbl.rows %}
+        <tr class="{% if tbl.total_row_index is not none and loop.index0 == tbl.total_row_index %}total-row{% endif %}">
+          {% for cell in row %}
+          <td>{{ cell }}</td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if tbl.unit_note %}<div class="table-unit-note">{{ tbl.unit_note }}</div>{% endif %}
+  </div>
+  {% endmacro %}
+
   <!-- ================= PAGE 1: OFFICIAL-STYLE COVER SHEET ================= -->
   <section class="cover-page">
     <svg class="cover-accent-svg" viewBox="0 0 110 110" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -619,29 +644,7 @@
     </div>
 
     {% if cn.real_facts_table %}
-    {% set tbl = cn.real_facts_table %}
-    <div class="table-wrap">
-      <div class="table-caption">{{ tbl.title }} <span class="badge badge-real">REAL POLICY</span></div>
-      <table class="data-table">
-        <thead>
-          <tr>
-            {% for col in tbl.columns %}
-            <th>{{ col }}</th>
-            {% endfor %}
-          </tr>
-        </thead>
-        <tbody>
-          {% for row in tbl.rows %}
-          <tr class="{% if tbl.total_row_index is not none and loop.index0 == tbl.total_row_index %}total-row{% endif %}">
-            {% for cell in row %}
-            <td>{{ cell }}</td>
-            {% endfor %}
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-      {% if tbl.unit_note %}<div class="table-unit-note">{{ tbl.unit_note }}</div>{% endif %}
-    </div>
+    {{ render_data_table(cn.real_facts_table, '<span class="badge badge-real">REAL POLICY</span>') }}
     {% endif %}
 
     {% if cn.fictional_disclaimer %}
@@ -651,28 +654,7 @@
     {% endif %}
 
     {% for tbl in cn.fictional_tables %}
-    <div class="table-wrap">
-      <div class="table-caption">{{ tbl.title }} <span class="badge badge-fictional">虛構練習數據</span></div>
-      <table class="data-table">
-        <thead>
-          <tr>
-            {% for col in tbl.columns %}
-            <th>{{ col }}</th>
-            {% endfor %}
-          </tr>
-        </thead>
-        <tbody>
-          {% for row in tbl.rows %}
-          <tr class="{% if tbl.total_row_index is not none and loop.index0 == tbl.total_row_index %}total-row{% endif %}">
-            {% for cell in row %}
-            <td>{{ cell }}</td>
-            {% endfor %}
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-      {% if tbl.unit_note %}<div class="table-unit-note">{{ tbl.unit_note }}</div>{% endif %}
-    </div>
+    {{ render_data_table(tbl, '<span class="badge badge-fictional">虛構練習數據</span>') }}
     {% endfor %}
 
     <div class="box box-scope">
@@ -763,28 +745,7 @@
       <p>{{ para }}</p>
       {% endfor %}
       {% for tbl in df.tables %}
-      <div class="table-wrap">
-        <div class="table-caption">{{ tbl.title }}</div>
-        <table class="data-table">
-          <thead>
-            <tr>
-              {% for col in tbl.columns %}
-              <th>{{ col }}</th>
-              {% endfor %}
-            </tr>
-          </thead>
-          <tbody>
-            {% for row in tbl.rows %}
-            <tr class="{% if tbl.total_row_index is not none and loop.index0 == tbl.total_row_index %}total-row{% endif %}">
-              {% for cell in row %}
-              <td>{{ cell }}</td>
-              {% endfor %}
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-        {% if tbl.unit_note %}<div class="table-unit-note">{{ tbl.unit_note }}</div>{% endif %}
-      </div>
+      {{ render_data_table(tbl) }}
       {% endfor %}
     </div>
     {% endfor %}

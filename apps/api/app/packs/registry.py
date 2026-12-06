@@ -1,4 +1,4 @@
-"""ExamPack plugin registry."""
+"""ExamPack plugin registry (exam-agnostic core)."""
 
 from __future__ import annotations
 
@@ -25,11 +25,3 @@ class ExamPackRegistry:
 
 
 registry = ExamPackRegistry()
-
-
-def register_builtin_packs() -> None:
-    """Register all built-in ExamPacks (currently hk-jre)."""
-    from app.packs.hk_jre.pack import HKJREPack
-
-    if "hk-jre" not in registry.list_ids():
-        registry.register(HKJREPack())

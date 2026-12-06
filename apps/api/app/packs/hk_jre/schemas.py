@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ClusterItemPayload(BaseModel):
+    title_zh: str
+    title_en: str
+    tension_archetype: str
+    policy_summary: str
+    stakeholders: list[str] = Field(default_factory=list)
+    source_article_ids: list[int] = Field(default_factory=list)
+    score: int = Field(default=75, ge=0, le=100)
+
+
+class ClusterListPayload(BaseModel):
+    as_of_date: str = ""
+    clusters: list[ClusterItemPayload] = Field(default_factory=list)
+
+
+class PaperBlueprintPayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    difficulty_mode: str = "realistic"
+    as_of_date: str = ""
+    variant: int | None = None
+    chinese_blueprint: dict[str, Any]
+    english_blueprint: dict[str, Any]
 
 
 class SourceAttribution(BaseModel):
@@ -32,8 +57,8 @@ class MathAssertion(BaseModel):
     assertion_id: str
     description: str
     expression: str  # Safe arithmetic expression evaluated via AST, e.g. "1760 / 7573 * 100"
-    expected: float
-    tolerance: float = 0.25
+    expected: float = Field(..., allow_inf_nan=False)
+    tolerance: float = Field(default=0.25, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
 class PlantedTrap(BaseModel):

@@ -52,16 +52,18 @@ export default function AdminConsolePage() {
             。
           </p>
 
-          <div className="mx-auto mt-4 max-w-md rounded-md border border-[#E6E3DA] bg-[#FAF9F5] p-3.5 text-left text-xs text-[#525B65]">
-            <div className="font-semibold text-[#0F2942]">
-              本地自建部署提示（.env.example 預設帳號）
+          {process.env.NODE_ENV === "development" && (
+            <div className="mx-auto mt-4 max-w-md rounded-md border border-[#E6E3DA] bg-[#FAF9F5] p-3.5 text-left text-xs text-[#525B65]">
+              <div className="font-semibold text-[#0F2942]">
+                本地自建部署提示（.env.example 預設帳號）
+              </div>
+              <p className="mt-1 font-mono text-[11px] leading-relaxed">
+                Email: admin@openexam.local
+                <br />
+                Password: ChangeMe123!
+              </p>
             </div>
-            <p className="mt-1 font-mono text-[11px] leading-relaxed">
-              Email: admin@openexam.local
-              <br />
-              Password: ChangeMe123!
-            </p>
-          </div>
+          )}
 
           <div className="mt-6 flex items-center justify-center gap-3">
             <Link

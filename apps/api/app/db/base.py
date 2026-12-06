@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from typing import Any
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -27,13 +29,23 @@ def init_engine(settings: Settings | None = None) -> AsyncEngine:
     global _engine, _session_factory
     cfg = settings or get_settings()
     cfg.ensure_sqlite_dir()
-    connect_args = {"check_same_thread": False} if cfg.database_url.startswith("sqlite") else {}
+    is_sqlite = cfg.database_url.startswith("sqlite")
+    connect_args = {"check_same_thread": False} if is_sqlite else {}
     _engine = create_async_engine(
         cfg.database_url,
         echo=False,
         future=True,
         connect_args=connect_args,
     )
+    if is_sqlite:
+        @event.listens_for(_engine.sync_engine, "connect")
+        def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.close()
+
     _session_factory = async_sessionmaker(
         bind=_engine,
         class_=AsyncSession,

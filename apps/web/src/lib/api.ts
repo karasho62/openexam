@@ -78,7 +78,11 @@ export function saveByokConfig(config: BYOKConfig | null): void {
   inMemoryByok = config;
   if (typeof window === "undefined") return;
   try {
-    if (!config || !config.enabled || !config.apiKey.trim()) {
+    if (
+      !config ||
+      !config.enabled ||
+      (config.provider !== "mock" && !config.apiKey.trim())
+    ) {
       window.sessionStorage.removeItem(BYOK_STORAGE_KEY);
     } else {
       window.sessionStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(config));
@@ -109,7 +113,34 @@ interface FetchOptions extends Omit<RequestInit, "body"> {
   includeByok?: boolean;
 }
 
-async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T> {
+let activeRefreshPromise: Promise<boolean> | null = null;
+
+async function tryRefreshAuthToken(): Promise<boolean> {
+  if (activeRefreshPromise) {
+    return activeRefreshPromise;
+  }
+  activeRefreshPromise = (async () => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+        credentials: "include",
+      });
+      return res.status === 200;
+    } catch {
+      return false;
+    } finally {
+      activeRefreshPromise = null;
+    }
+  })();
+  return activeRefreshPromise;
+}
+
+async function apiFetch<T>(
+  path: string,
+  options: FetchOptions = {},
+  allowTokenRefresh = true
+): Promise<T> {
   const { body, includeByok = false, headers: customHeaders, ...rest } = options;
 
   const headers: Record<string, string> = {
@@ -118,6 +149,10 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
     ...(includeByok ? getByokHeaders() : {}),
     ...(customHeaders as Record<string, string> | undefined),
   };
+
+  const hasByokHeaders = Object.keys(headers).some((key) =>
+    key.toLowerCase().startsWith("x-openexam-byok-")
+  );
 
   let response: Response;
   try {
@@ -132,6 +167,18 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
       0,
       `無法連接 OpenExam 後端服務 (${API_BASE_URL})，請確認 API 伺服器已啟動。`
     );
+  }
+
+  if (
+    response.status === 401 &&
+    allowTokenRefresh &&
+    !path.startsWith("/api/v1/auth/") &&
+    !hasByokHeaders
+  ) {
+    const refreshed = await tryRefreshAuthToken();
+    if (refreshed) {
+      return apiFetch<T>(path, options, false);
+    }
   }
 
   if (response.status === 204) {

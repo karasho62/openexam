@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any, TypeVar
 
 import httpx
+from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +22,31 @@ from app.llm.providers import BaseLLMProvider, build_provider
 from app.llm.types import STAGE_DEFAULTS, LLMProviderError, LLMRequest, LLMResponse
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedRoute:
+    """Resolved execution parameters for a single LLM stage call."""
+
+    provider: BaseLLMProvider
+    provider_name: str
+    model_name: str
+    temperature: float
+    max_tokens: int
+    is_byok: bool
+    secret: str
+
+    def __repr__(self) -> str:
+        return (
+            f"_ResolvedRoute(provider_name={self.provider_name!r}, "
+            f"model_name={self.model_name!r}, temperature={self.temperature!r}, "
+            f"max_tokens={self.max_tokens!r}, is_byok={self.is_byok!r}, "
+            "secret='***REDACTED***')"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
 
 # Approximate USD per 1M tokens (input, output) for usage ledger cost estimates.
 _MODEL_PRICING_PER_MILLION: list[tuple[str, tuple[float, float]]] = [
@@ -110,8 +137,8 @@ class LLMRouter:
         self,
         stage: str,
         byok: BYOKConfig | None = None,
-    ) -> tuple[BaseLLMProvider, str, str, float, int, bool, str]:
-        """Return (provider, provider_name, model_name, temperature, max_tokens, is_byok, secret)."""
+    ) -> _ResolvedRoute:
+        """Resolve provider adapter, model, sampling params, and secret for a stage."""
         default_temp, default_max = STAGE_DEFAULTS.get(stage, (0.3, 4096))
 
         if byok is not None:
@@ -123,14 +150,14 @@ class LLMRouter:
                 provider_name=provider_name,
                 http_client=self._http_client,
             )
-            return (
-                provider,
-                provider_name,
-                byok.model,
-                default_temp,
-                default_max,
-                True,
-                byok.api_key,
+            return _ResolvedRoute(
+                provider=provider,
+                provider_name=provider_name,
+                model_name=byok.model,
+                temperature=default_temp,
+                max_tokens=default_max,
+                is_byok=True,
+                secret=byok.api_key,
             )
 
         stmt = (
@@ -151,7 +178,13 @@ class LLMRouter:
 
         api_key = ""
         if cfg.api_key_encrypted:
-            api_key = decrypt_secret(cfg.api_key_encrypted, settings=self.settings)
+            try:
+                api_key = decrypt_secret(cfg.api_key_encrypted, settings=self.settings)
+            except (InvalidToken, ValueError) as exc:
+                raise LLMProviderError(
+                    f"Failed to decrypt API key for LLM provider '{cfg.name}'. "
+                    "Verify ENCRYPTION_KEY / SECRET_KEY configuration."
+                ) from exc
 
         provider = self._provider_override or build_provider(
             provider_type=cfg.provider_type,
@@ -160,14 +193,14 @@ class LLMRouter:
             provider_name=cfg.name,
             http_client=self._http_client,
         )
-        return (
-            provider,
-            cfg.name,
-            route.model_name,
-            route.temperature,
-            route.max_tokens,
-            False,
-            api_key,
+        return _ResolvedRoute(
+            provider=provider,
+            provider_name=cfg.name,
+            model_name=route.model_name,
+            temperature=route.temperature,
+            max_tokens=route.max_tokens,
+            is_byok=False,
+            secret=api_key,
         )
 
     async def _record_usage(
@@ -187,7 +220,7 @@ class LLMRouter:
         secret_to_redact: str | None = None,
     ) -> None:
         safe_error = (
-            redact_secret_from_text(error_message[:1000], secret_to_redact)
+            redact_secret_from_text(error_message, secret_to_redact)[:1000]
             if error_message
             else None
         )
@@ -216,6 +249,7 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         response_model: type[TModel] | None = None,
+        response_schema: dict[str, Any] | None = None,
         byok: BYOKConfig | None = None,
         user_id: int | None = None,
         job_id: int | None = None,
@@ -224,48 +258,61 @@ class LLMRouter:
         max_tokens_override: int | None = None,
     ) -> tuple[Any, LLMResponse]:
         """Execute a stage LLM call, parse/validate JSON (with 1 auto-repair retry), and log."""
-        (
-            provider,
-            provider_name,
-            model_name,
-            temperature,
-            max_tokens,
-            is_byok,
-            secret,
-        ) = await self._resolve_route(stage=stage, byok=byok)
+        resolved = await self._resolve_route(stage=stage, byok=byok)
 
-        temp = temperature_override if temperature_override is not None else temperature
-        mtok = max_tokens_override if max_tokens_override is not None else max_tokens
-        current_prompt = user_prompt
+        temp = temperature_override if temperature_override is not None else resolved.temperature
+        mtok = max_tokens_override if max_tokens_override is not None else resolved.max_tokens
+
+        effective_schema: dict[str, Any] | None = None
+        if response_model is not None:
+            effective_schema = response_model.model_json_schema()
+        elif response_schema:
+            effective_schema = response_schema
+
+        compact_schema = (
+            json.dumps(effective_schema, ensure_ascii=False, separators=(",", ":"))
+            if effective_schema
+            else ""
+        )
+
+        if compact_schema:
+            current_prompt = (
+                f"{user_prompt}\n\n"
+                "JSON SCHEMA COMPLIANCE: Return ONLY a single strictly valid JSON payload "
+                "conforming to this exact JSON Schema (all required keys and types must match):\n"
+                f"{compact_schema}"
+            )
+        else:
+            current_prompt = user_prompt
 
         for attempt in range(2):
             req = LLMRequest(
                 stage=stage,
                 system_prompt=system_prompt,
                 user_prompt=current_prompt,
-                model=model_name,
+                model=resolved.model_name,
                 temperature=temp,
                 max_tokens=mtok,
                 json_mode=True,
                 context=context or {},
             )
             try:
-                resp = await provider.complete(req)
+                resp = await resolved.provider.complete(req)
             except Exception as exc:
-                safe_msg = redact_secret_from_text(str(exc), secret)
+                safe_msg = redact_secret_from_text(str(exc), resolved.secret)
                 await self._record_usage(
                     user_id=user_id,
                     job_id=job_id,
                     stage=stage,
-                    provider_name=provider_name,
-                    model_name=model_name,
-                    is_byok=is_byok,
+                    provider_name=resolved.provider_name,
+                    model_name=resolved.model_name,
+                    is_byok=resolved.is_byok,
                     prompt_tokens=0,
                     completion_tokens=0,
                     latency_ms=0,
                     status="error",
                     error_message=safe_msg,
-                    secret_to_redact=secret,
+                    secret_to_redact=resolved.secret,
                 )
                 raise LLMProviderError(safe_msg) from exc
 
@@ -283,15 +330,15 @@ class LLMRouter:
                     user_id=user_id,
                     job_id=job_id,
                     stage=stage,
-                    provider_name=provider_name,
-                    model_name=resp.model or model_name,
-                    is_byok=is_byok,
+                    provider_name=resolved.provider_name,
+                    model_name=resp.model or resolved.model_name,
+                    is_byok=resolved.is_byok,
                     prompt_tokens=resp.prompt_tokens,
                     completion_tokens=resp.completion_tokens,
                     latency_ms=resp.latency_ms,
                     status="error" if is_last else "schema_retry",
                     error_message=err_text,
-                    secret_to_redact=secret,
+                    secret_to_redact=resolved.secret,
                 )
                 if is_last:
                     raise LLMProviderError(
@@ -299,16 +346,15 @@ class LLMRouter:
                         f"{err_text}"
                     ) from parse_err
 
-                schema_hint = ""
-                if response_model is not None:
-                    schema_hint = (
-                        "\nExpected JSON schema:\n"
-                        + json.dumps(response_model.model_json_schema(), ensure_ascii=False)[:2500]
-                    )
+                schema_hint = (
+                    f"\nExpected JSON Schema (full):\n{compact_schema}"
+                    if compact_schema
+                    else ""
+                )
                 current_prompt = (
                     f"{user_prompt}\n\n"
                     f"SCHEMA REPAIR REQUIRED: Your previous response failed JSON/schema validation "
-                    f"with error:\n{err_text}\n"
+                    f"with error:\n{err_text}"
                     f"{schema_hint}\n"
                     "Return ONLY a single strictly valid JSON payload fixing all errors above."
                 )
@@ -318,14 +364,14 @@ class LLMRouter:
                 user_id=user_id,
                 job_id=job_id,
                 stage=stage,
-                provider_name=provider_name,
-                model_name=resp.model or model_name,
-                is_byok=is_byok,
+                provider_name=resolved.provider_name,
+                model_name=resp.model or resolved.model_name,
+                is_byok=resolved.is_byok,
                 prompt_tokens=resp.prompt_tokens,
                 completion_tokens=resp.completion_tokens,
                 latency_ms=resp.latency_ms,
                 status="ok",
-                secret_to_redact=secret,
+                secret_to_redact=resolved.secret,
             )
             return validated, resp
 

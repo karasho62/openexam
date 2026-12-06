@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import HTTPException, status
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,7 +13,6 @@ from app.auth.byok import BYOKConfig
 from app.db.models import ExamAttempt, ExamPaper, User
 from app.llm.router import LLMRouter
 from app.packs.base import ExamPack
-from app.packs.hk_jre.schemas import JREGradingReport
 
 
 def compute_word_count(
@@ -46,8 +46,28 @@ async def grade_essay(
     user: User | None = None,
     attempt_id: int | None = None,
     byok: BYOKConfig | None = None,
-) -> tuple[ExamAttempt | None, JREGradingReport, bool]:
+) -> tuple[ExamAttempt | None, Any, bool]:
     """Run deterministic essay metrics + LLM grader and persist ExamAttempt if authenticated."""
+    # Validate attempt_id ownership BEFORE incurring any LLM call or quota deduction.
+    existing_draft: ExamAttempt | None = None
+    if user is not None and attempt_id is not None:
+        res = await db.execute(
+            select(ExamAttempt).where(
+                ExamAttempt.id == attempt_id,
+                ExamAttempt.user_id == user.id,
+                ExamAttempt.paper_id == paper.id,
+            )
+        )
+        found = res.scalar_one_or_none()
+        if found is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attempt not found.",
+            )
+        # Preserve historical graded attempts: only reuse the row if it is still a draft.
+        if found.status != "graded":
+            existing_draft = found
+
     metrics = pack.compute_deterministic_essay_metrics(question_key, essay_text)
     prompt_spec = pack.build_grading_prompt(
         paper_json=paper.paper_json,
@@ -61,10 +81,12 @@ async def grade_essay(
         stage="grader",
         system_prompt=prompt_spec.system_prompt,
         user_prompt=prompt_spec.user_prompt,
-        response_model=JREGradingReport,
+        response_model=pack.grading_schema_model(),
+        response_schema=prompt_spec.response_schema or None,
         byok=byok,
         user_id=user.id if user is not None else None,
         context={
+            "pack_id": pack.pack_id,
             "question_key": question_key,
             "essay_text": essay_text,
             "paper_json": paper.paper_json,
@@ -74,36 +96,36 @@ async def grade_essay(
         },
     )
 
-    merged_metrics: dict[str, int | float | list[str]] = dict(report.deterministic_metrics)
-    for k, v in metrics.items():
-        if isinstance(v, (int, float, list)):
-            merged_metrics[k] = v
-
-    final_report = report.model_copy(
-        update={
-            "question_key": question_key,
-            "deterministic_metrics": merged_metrics,
-        }
-    )
+    if isinstance(report, BaseModel):
+        base_metrics = dict(getattr(report, "deterministic_metrics", None) or {})
+        merged_metrics: dict[str, int | float | list[str]] = base_metrics
+        for k, v in metrics.items():
+            if isinstance(v, (int, float, list)):
+                merged_metrics[k] = v
+        final_report: Any = report.model_copy(
+            update={
+                "question_key": question_key,
+                "deterministic_metrics": merged_metrics,
+            }
+        )
+        report_dict = final_report.model_dump()
+        overall_score_val = float(getattr(final_report, "overall_score", 0.0))
+    else:
+        report_dict = dict(report) if isinstance(report, dict) else {"result": report}
+        merged_metrics = dict(report_dict.get("deterministic_metrics") or {})
+        for k, v in metrics.items():
+            if isinstance(v, (int, float, list)):
+                merged_metrics[k] = v
+        report_dict["question_key"] = question_key
+        report_dict["deterministic_metrics"] = merged_metrics
+        final_report = report_dict
+        overall_score_val = float(report_dict.get("overall_score", 0.0))
 
     if user is None:
         return None, final_report, False
 
-    attempt: ExamAttempt | None = None
-    if attempt_id is not None:
-        res = await db.execute(
-            select(ExamAttempt).where(
-                ExamAttempt.id == attempt_id,
-                ExamAttempt.user_id == user.id,
-                ExamAttempt.paper_id == paper.id,
-            )
-        )
-        attempt = res.scalar_one_or_none()
-        if attempt is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Attempt not found.",
-            )
+    if existing_draft is not None:
+        attempt = existing_draft
     else:
         attempt = ExamAttempt(
             paper_id=paper.id,
@@ -117,8 +139,8 @@ async def grade_essay(
     attempt.word_count = compute_word_count(question_key, essay_text, merged_metrics)
     attempt.elapsed_seconds = max(0, int(elapsed_seconds))
     attempt.status = "graded"
-    attempt.grading_json = final_report.model_dump()
-    attempt.overall_score = float(final_report.overall_score)
+    attempt.grading_json = report_dict
+    attempt.overall_score = overall_score_val
 
     await db.commit()
     await db.refresh(attempt)

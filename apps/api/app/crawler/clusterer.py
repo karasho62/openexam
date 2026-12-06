@@ -1,10 +1,11 @@
-"""Daily news-to-policy topic clustering via fast_screen LLM with deterministic fallback."""
+"""Daily news-to-policy topic clustering via fast_screen LLM with pack-delegated fallback."""
 
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -15,136 +16,10 @@ from app.llm.router import LLMRouter
 from app.llm.types import LLMProviderError
 from app.packs.base import ExamPack
 
-_ARCHETYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "tech_new_economy": (
-        "網約車",
-        "的士",
-        "人工智能",
-        "ai",
-        "平台",
-        "科技",
-        "數碼",
-        "創科",
-        "ride-hailing",
-        "platform",
-        "digital",
-    ),
-    "welfare_distribution": (
-        "醫療",
-        "急症",
-        "公屋",
-        "房屋",
-        "長者",
-        "福利",
-        "扶貧",
-        "津貼",
-        "healthcare",
-        "housing",
-        "welfare",
-        "pension",
-    ),
-    "economy_industry": (
-        "經濟",
-        "財政",
-        "預算案",
-        "盛事",
-        "旅遊",
-        "人才",
-        "貿易",
-        "金融",
-        "economy",
-        "budget",
-        "tourism",
-        "talent",
-    ),
-    "regulation_freedom": (
-        "規管",
-        "控煙",
-        "禁煙",
-        "私隱",
-        "監管",
-        "牌照",
-        "執法",
-        "regulation",
-        "tobacco",
-        "privacy",
-        "licensing",
-    ),
-    "resources_environment": (
-        "垃圾",
-        "回收",
-        "環保",
-        "減廢",
-        "填海",
-        "土地",
-        "能源",
-        "碳中和",
-        "waste",
-        "recycling",
-        "climate",
-        "land",
-    ),
-    "social_consensus": (
-        "教育",
-        "社區",
-        "文化",
-        "保育",
-        "價值",
-        "青年",
-        "家庭",
-        "education",
-        "heritage",
-        "community",
-        "youth",
-    ),
-}
-
-
-def _classify_archetype(text: str, valid_ids: list[str]) -> str:
-    lower = text.lower()
-    best_id = valid_ids[0] if valid_ids else "welfare_distribution"
-    best_hits = 0
-    for arch_id in valid_ids:
-        keywords = _ARCHETYPE_KEYWORDS.get(arch_id, ())
-        hits = sum(1 for kw in keywords if kw in lower)
-        if hits > best_hits:
-            best_hits = hits
-            best_id = arch_id
-    return best_id
-
-
-def _deterministic_fallback_clusters(
-    articles: list[NewsArticle],
-    valid_archetypes: list[str],
-) -> list[dict[str, Any]]:
-    """Group articles deterministically by inferred tension archetype when LLM is unavailable."""
-    grouped: dict[str, list[NewsArticle]] = {}
-    for art in articles:
-        blob = f"{art.title} {art.summary} {art.extracted_text[:400]}"
-        arch = _classify_archetype(blob, valid_archetypes)
-        grouped.setdefault(arch, []).append(art)
-
-    results: list[dict[str, Any]] = []
-    for arch, group in grouped.items():
-        lead = group[0]
-        combined_summary = " ".join(
-            (a.summary or a.title) for a in group[:3]
-        ).strip()[:600]
-        results.append(
-            {
-                "title_zh": lead.title[:280],
-                "title_en": f"Policy Focus: {lead.title[:200]}",
-                "tension_archetype": arch,
-                "policy_summary": combined_summary or lead.title,
-                "stakeholders": ["市民大眾", "特區政府相關政策局", "業界持份者"],
-                "source_article_ids": [a.id for a in group],
-                "score": min(92, 72 + len(group) * 5),
-            }
-        )
-    return results
-
 
 def _normalize_cluster_list(raw_output: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_output, BaseModel):
+        raw_output = raw_output.model_dump()
     if isinstance(raw_output, list):
         return [item for item in raw_output if isinstance(item, dict)]
     if isinstance(raw_output, dict):
@@ -223,10 +98,13 @@ async def cluster_recent_articles(
             stage="fast_screen",
             system_prompt=prompt_spec.system_prompt,
             user_prompt=prompt_spec.user_prompt,
+            response_model=pack.cluster_schema_model(),
+            response_schema=prompt_spec.response_schema or None,
             byok=byok,
             user_id=user_id,
             job_id=job_id,
             context={
+                "pack_id": pack.pack_id,
                 "as_of_date": target_date.isoformat(),
                 "articles": article_payload,
             },
@@ -236,7 +114,7 @@ async def cluster_recent_articles(
         raw_clusters = []
 
     if not raw_clusters:
-        raw_clusters = _deterministic_fallback_clusters(unclustered, taxonomy_ids)
+        raw_clusters = pack.classify_articles_fallback(article_payload)
 
     batch_ids = [a.id for a in unclustered]
     batch_id_set = set(batch_ids)
@@ -251,10 +129,22 @@ async def cluster_recent_articles(
 
         arch = str(item.get("tension_archetype") or "").strip()
         if taxonomy_ids and arch not in taxonomy_ids:
-            arch = _classify_archetype(
-                f"{title_zh} {title_en} {item.get('policy_summary', '')}",
-                taxonomy_ids,
+            fallback_one = pack.classify_articles_fallback(
+                [
+                    {
+                        "id": None,
+                        "title": title_zh,
+                        "summary": f"{title_en} {item.get('policy_summary', '')}",
+                        "extracted_text": "",
+                    }
+                ]
             )
+            inferred = (
+                str(fallback_one[0].get("tension_archetype") or "")
+                if fallback_one
+                else ""
+            )
+            arch = inferred if inferred in taxonomy_ids else taxonomy_ids[0]
 
         raw_ids = item.get("source_article_ids") or []
         linked_ids = [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 from datetime import date
 from typing import Any
@@ -144,6 +145,7 @@ class _FakePack(ExamPack):
     """Self-contained ExamPack for deterministic pipeline and repair-loop testing."""
 
     pack_id = "hk-jre"
+    code_token = "JRE"
     name = "Fake HK JRE"
     description = "Test pack"
     version = "0.1.0"
@@ -152,6 +154,15 @@ class _FakePack(ExamPack):
 
     def __init__(self) -> None:
         self.verify_calls = 0
+
+    def paper_schema_model(self):  # type: ignore[override]
+        return JREPaperPayload
+
+    def answer_key_schema_model(self):  # type: ignore[override]
+        return JREAnswerKeyPayload
+
+    def grading_schema_model(self):  # type: ignore[override]
+        return JREGradingReport
 
     def get_default_sources(self) -> list[SourceSeed]:
         return []
@@ -442,7 +453,7 @@ async def test_run_daily_batch_generates_multiple_diverse_papers(
         run_crawl=False,
         as_of_date=date(2026, 12, 6),
     )
-    assert job.status == "completed"
+    assert job.status == "succeeded"
     assert len(papers) == 2
     assert len(job.result_paper_ids_json) == 2
     assert papers[0].paper_code != papers[1].paper_code
@@ -541,7 +552,13 @@ async def test_scheduler_cron_validation_and_live_reschedule() -> None:
 
 
 @pytest.mark.asyncio
-async def test_api_e2e_guest_user_byok_and_admin_flows(api_client) -> None:  # type: ignore[no-untyped-def]
+async def test_api_e2e_guest_user_byok_and_admin_flows(
+    api_client, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(
+        "app.security_net._resolve_host_ips",
+        lambda host, port: [ipaddress.ip_address("93.184.216.34")],
+    )
     # 1. Health & Packs
     health = await api_client.get("/api/v1/health")
     assert health.status_code == 200
@@ -752,7 +769,7 @@ async def test_api_e2e_guest_user_byok_and_admin_flows(api_client) -> None:  # t
     )
     assert daily_run.status_code == 200
     dr = daily_run.json()
-    assert dr["job"]["status"] == "completed"
+    assert dr["job"]["status"] == "succeeded"
     assert len(dr["generated_papers"]) == 2
 
     jobs_resp = await api_client.get("/api/v1/admin/jobs?limit=10")

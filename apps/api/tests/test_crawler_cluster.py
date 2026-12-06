@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 from datetime import date
 from typing import Any
@@ -145,7 +146,13 @@ class _StaticClusterProvider(BaseLLMProvider):
 
 
 @pytest.mark.asyncio
-async def test_robots_cache_parses_rules_and_caches_per_host() -> None:
+async def test_robots_cache_parses_rules_and_caches_per_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.security_net._resolve_host_ips",
+        lambda host, port: [ipaddress.ip_address("93.184.216.34")],
+    )
     robots_hits = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -173,8 +180,12 @@ async def test_robots_cache_parses_rules_and_caches_per_host() -> None:
 
 @pytest.mark.asyncio
 async def test_crawl_pack_sources_dedup_and_graceful_fallback(
-    db_session: AsyncSession, test_settings: Settings
+    db_session: AsyncSession, test_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        "app.security_net._resolve_host_ips",
+        lambda host, port: [ipaddress.ip_address("93.184.216.34")],
+    )
     source = NewsSource(
         pack_id="hk-jre",
         name="Test HK Feed",
@@ -329,3 +340,200 @@ async def test_cluster_recent_articles_with_llm_and_fallback(
 
     all_saved = (await db_session.execute(select(PolicyCluster))).scalars().all()
     assert len(all_saved) == 2
+
+
+@pytest.mark.asyncio
+async def test_crawler_blocks_ssrf_redirect_and_oversized_body_and_enforces_hop_limit(
+    db_session: AsyncSession, test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.security_net._resolve_host_ips",
+        lambda host, port: [ipaddress.ip_address("93.184.216.34")],
+    )
+    src_ssrf = NewsSource(
+        pack_id="hk-jre",
+        name="Redirect SSRF Feed",
+        url="https://redirect-evil.example.hk/rss.xml",
+        source_type="rss",
+        language="en",
+        category="media",
+        is_enabled=True,
+    )
+    src_loop = NewsSource(
+        pack_id="hk-jre",
+        name="Redirect Loop Feed",
+        url="https://redirect-loop.example.hk/rss.xml",
+        source_type="rss",
+        language="en",
+        category="media",
+        is_enabled=True,
+    )
+    src_huge = NewsSource(
+        pack_id="hk-jre",
+        name="Oversized Feed",
+        url="https://huge.example.hk/rss.xml",
+        source_type="rss",
+        language="en",
+        category="media",
+        is_enabled=True,
+    )
+    db_session.add_all([src_ssrf, src_loop, src_huge])
+    await db_session.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        if request.url.host == "redirect-evil.example.hk":
+            return httpx.Response(
+                302, headers={"Location": "http://169.254.169.254/latest/meta-data/"}
+            )
+        if request.url.host == "169.254.169.254":
+            raise AssertionError("Crawler MUST NEVER follow redirect to link-local metadata IP")
+        if request.url.host == "redirect-loop.example.hk":
+            return httpx.Response(302, headers={"Location": "https://redirect-loop.example.hk/rss.xml"})
+        if request.url.host == "huge.example.hk":
+            return httpx.Response(200, content=b"A" * (5 * 1024 * 1024 + 64))
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    ) as client:
+        res = await crawl_pack_sources(
+            db_session,
+            pack_id="hk-jre",
+            settings=test_settings,
+            http_client=client,
+            robots_cache=RobotsCache(),
+            per_domain_delay=0.0,
+        )
+
+    assert res["fetched_articles"] == 0
+    assert len(res["errors"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_crawler_deduplicates_syndicated_similar_titles_and_scopes_url_hash_per_pack(
+    db_session: AsyncSession, test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.crawler.fetcher import titles_are_similar
+
+    monkeypatch.setattr(
+        "app.security_net._resolve_host_ips",
+        lambda host, port: [ipaddress.ip_address("93.184.216.34")],
+    )
+
+    assert titles_are_similar(
+        "政務司討論網約車規管框架與的士業轉型 - RTHK",
+        "政務司討論網約車規管框架與的士業轉型 | 明報",
+    )
+    assert titles_are_similar(
+        "Hong Kong government unveils smart off-peak freight corridor pilot",
+        "Hong Kong Government Unveils Smart Off-Peak Freight Corridor Pilot - SCMP",
+    )
+    assert not titles_are_similar(
+        "政務司討論網約車規管框架與的士業轉型",
+        "公營醫療急症室收費檢討與安全網改革",
+    )
+
+    rss_a = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Feed A</title>
+      <item>
+        <title>政府宣布檢討公營醫療急症室收費及安全網機制 - RTHK</title>
+        <link>https://host-a.example.hk/news/1001</link>
+        <description>醫務衞生局交代檢討細節。</description>
+      </item>
+    </channel></rss>"""
+
+    rss_b = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Feed B</title>
+      <item>
+        <title>政府宣布檢討公營醫療急症室收費及安全網機制 | 明報</title>
+        <link>https://host-b.example.hk/article/9999</link>
+        <description>相同新聞經另一傳媒轉載。</description>
+      </item>
+    </channel></rss>"""
+
+    s1 = NewsSource(
+        pack_id="hk-jre",
+        name="Host A",
+        url="https://host-a.example.hk/rss.xml",
+        source_type="rss",
+        language="zh-HK",
+        category="public",
+        is_enabled=True,
+    )
+    s2 = NewsSource(
+        pack_id="hk-jre",
+        name="Host B",
+        url="https://host-b.example.hk/rss.xml",
+        source_type="rss",
+        language="zh-HK",
+        category="media",
+        is_enabled=True,
+    )
+    db_session.add_all([s1, s2])
+    await db_session.commit()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nCrawl-delay: 0\nAllow: /\n")
+        if request.url.host == "host-a.example.hk" and request.url.path == "/rss.xml":
+            return httpx.Response(200, text=rss_a)
+        if request.url.host == "host-b.example.hk" and request.url.path == "/rss.xml":
+            return httpx.Response(200, text=rss_b)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    ) as client:
+        res = await crawl_pack_sources(
+            db_session,
+            pack_id="hk-jre",
+            settings=test_settings,
+            http_client=client,
+            robots_cache=RobotsCache(),
+            per_domain_delay=0.0,
+        )
+
+    # Syndicated duplicate title across distinct URLs/hosts must be deduplicated -> only 1 inserted
+    assert res["fetched_articles"] == 1
+
+    # Same url_hash in a DIFFERENT pack_id must be allowed (pack-scoped unique constraint)
+    other_pack_article = NewsArticle(
+        pack_id="cn-shenlun",
+        url_hash=compute_url_hash("https://host-a.example.hk/news/1001"),
+        url="https://host-a.example.hk/news/1001",
+        title="Cross-pack same URL",
+        summary="Allowed in another pack",
+        language="zh-HK",
+    )
+    db_session.add(other_pack_article)
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_robots_cache_honors_crawl_delay_and_sqlite_pragmas(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import text
+
+    monkeypatch.setattr(
+        "app.security_net._resolve_host_ips",
+        lambda host, port: [ipaddress.ip_address("93.184.216.34")],
+    )
+
+    # Verify SQLite PRAGMA foreign_keys=ON & journal_mode=wal
+    fk_val = (await db_session.execute(text("PRAGMA foreign_keys"))).scalar_one()
+    jm_val = str((await db_session.execute(text("PRAGMA journal_mode"))).scalar_one()).lower()
+    assert fk_val == 1
+    assert jm_val == "wal"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nCrawl-delay: 2\nAllow: /\n")
+        return httpx.Response(200, text="ok")
+
+    cache = RobotsCache()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await cache.can_fetch("https://slow.example.hk/feed.xml", "OpenExamBot", client) is True
+        assert cache.get_crawl_delay("https://slow.example.hk/feed.xml", "OpenExamBot") == 2.0

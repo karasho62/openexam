@@ -22,6 +22,7 @@ import { useAuth } from "@/lib/auth-context";
 import {
   formatCountdown,
   formatDateTimeHK,
+  getRubricDimensionLabel,
   getTensionMeta,
 } from "@/lib/exam-utils";
 import type { DashboardStatsResponse } from "@/lib/types";
@@ -242,7 +243,7 @@ export default function StudyDashboardPage() {
                       <div key={dimName}>
                         <div className="flex items-baseline justify-between text-xs">
                           <span className="font-medium text-[#1C232B]">
-                            {dimName}
+                            {getRubricDimensionLabel(dimName)}
                           </span>
                           <span className="font-mono font-bold text-[#0F2942] tabular-nums">
                             {avg.toFixed(1)} / 10

@@ -7,9 +7,11 @@ from typing import Any
 
 from app.packs.base import PromptSpec
 from app.packs.hk_jre.schemas import (
+    ClusterListPayload,
     JREAnswerKeyPayload,
     JREGradingReport,
     JREPaperPayload,
+    PaperBlueprintPayload,
 )
 from app.packs.hk_jre.taxonomy import (
     EO_GUARDRAILS,
@@ -71,28 +73,7 @@ def build_cluster_prompt(articles: list[dict[str, Any]], as_of_date: str) -> Pro
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         stage="fast_screen",
-        response_schema={
-            "type": "object",
-            "required": ["as_of_date", "clusters"],
-            "properties": {
-                "as_of_date": {"type": "string"},
-                "clusters": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "required": [
-                            "title_zh",
-                            "title_en",
-                            "tension_archetype",
-                            "policy_summary",
-                            "stakeholders",
-                            "source_article_ids",
-                            "score",
-                        ],
-                    },
-                },
-            },
-        },
+        response_schema=ClusterListPayload.model_json_schema(),
     )
 
 
@@ -140,15 +121,7 @@ def build_blueprint_prompt(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         stage="blueprint",
-        response_schema={
-            "type": "object",
-            "required": [
-                "difficulty_mode",
-                "as_of_date",
-                "chinese_blueprint",
-                "english_blueprint",
-            ],
-        },
+        response_schema=PaperBlueprintPayload.model_json_schema(),
     )
 
 

@@ -19,6 +19,7 @@ from app.routers import api_v1_router
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
+    settings.validate_production_security()
     init_engine(settings)
     await bootstrap_application(settings=settings)
 
@@ -40,6 +41,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    if "*" in settings.cors_origin_list:
+        raise RuntimeError(
+            "Wildcard '*' in CORS_ORIGINS is forbidden when allow_credentials=True."
+        )
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,

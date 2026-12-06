@@ -1,6 +1,8 @@
-"""HK JRE policy tension taxonomy and clean-room civil-service structural frameworks."""
+"""HK JRE policy tension taxonomy, shared archetype classifier, and civil-service frameworks."""
 
 from __future__ import annotations
+
+from typing import Any
 
 from app.packs.base import TensionArchetype
 
@@ -56,6 +58,252 @@ HK_JRE_TAXONOMY: list[TensionArchetype] = [
 ]
 
 VALID_ARCHETYPE_IDS: frozenset[str] = frozenset(item.id for item in HK_JRE_TAXONOMY)
+
+# Single source of truth for deterministic HK JRE article classification & fallback clustering
+ARCHETYPE_CLASSIFICATION_RULES: tuple[
+    tuple[str, str, str, list[str], tuple[str, ...]], ...
+] = (
+    (
+        "welfare_distribution",
+        "民生與福利資源配置焦點",
+        "Welfare, Healthcare & Housing Policy Focus",
+        ["勞工及福利局", "醫務衞生局", "房屋局", "基層及長者市民", "社會服務機構"],
+        (
+            "醫療",
+            "醫院",
+            "急症",
+            "公屋",
+            "房屋",
+            "長者",
+            "福利",
+            "扶貧",
+            "綜援",
+            "津貼",
+            "基層",
+            "housing",
+            "hospital",
+            "health",
+            "healthcare",
+            "elderly",
+            "welfare",
+            "pension",
+        ),
+    ),
+    (
+        "economy_industry",
+        "經濟轉型、公共財政與產業政策焦點",
+        "Economic Competitiveness, Budget & Industry Focus",
+        ["財政司司長辦公室", "商務及經濟發展局", "本地中小企", "金融及旅遊業界", "納稅人"],
+        (
+            "經濟",
+            "財政",
+            "預算",
+            "預算案",
+            "貿易",
+            "金融",
+            "旅遊",
+            "盛事",
+            "人才",
+            "機場",
+            "港口",
+            "物流",
+            "貨運",
+            "股市",
+            "economy",
+            "trade",
+            "finance",
+            "tourism",
+            "budget",
+            "talent",
+            "logistics",
+            "freight",
+            "port",
+            "market",
+        ),
+    ),
+    (
+        "regulation_freedom",
+        "公共規管、執法與營商彈性焦點",
+        "Public Regulation, Safety & Market Freedom Focus",
+        ["相關政策局及執法部門", "業界商會", "前線從業員", "消費者及市民", "立法會議員"],
+        (
+            "規管",
+            "法例",
+            "條例",
+            "罰款",
+            "牌照",
+            "監管",
+            "執法",
+            "安全",
+            "控煙",
+            "禁煙",
+            "私隱",
+            "交通",
+            "regulation",
+            "law",
+            "bill",
+            "license",
+            "licensing",
+            "tobacco",
+            "privacy",
+            "safety",
+            "transport",
+        ),
+    ),
+    (
+        "resources_environment",
+        "土地資源、基建發展與環境可持續焦點",
+        "Land Supply, Infrastructure & Sustainability Focus",
+        ["發展局", "環境及生態局", "環保團體", "建造及物業業界", "受影響社區居民"],
+        (
+            "環保",
+            "減廢",
+            "碳",
+            "碳中和",
+            "能源",
+            "氣候",
+            "垃圾",
+            "回收",
+            "填海",
+            "土地",
+            "北部都會區",
+            "基建",
+            "冷氣",
+            "climate",
+            "energy",
+            "waste",
+            "recycling",
+            "land",
+            "green",
+            "environment",
+            "cooling",
+        ),
+    ),
+    (
+        "tech_new_economy",
+        "創科監管、人工智能與數碼經濟焦點",
+        "AI Governance, Digital Economy & Innovation Focus",
+        ["創新科技及工業局", "科技企業及初創", "傳統受影響從業員", "私隱專員公署", "數碼服務用戶"],
+        (
+            "科技",
+            "創科",
+            "數碼",
+            "人工智能",
+            "網約車",
+            "網約",
+            "的士",
+            "平台",
+            "網絡",
+            "數據",
+            "ai",
+            "ride-hailing",
+            "tech",
+            "digital",
+            "cyber",
+            "data",
+            "platform",
+            "innovation",
+        ),
+    ),
+    (
+        "social_consensus",
+        "教育、文化保育與社會價值共識焦點",
+        "Education, Culture & Social Consensus Focus",
+        ["教育局", "文化體育及旅遊局", "學界及家長", "青年及社區組織", "公眾人士"],
+        (
+            "教育",
+            "學校",
+            "大學",
+            "學生",
+            "青年",
+            "家庭",
+            "文化",
+            "體育",
+            "社區",
+            "保育",
+            "價值",
+            "education",
+            "school",
+            "university",
+            "youth",
+            "culture",
+            "heritage",
+            "community",
+        ),
+    ),
+)
+
+
+def classify_hk_jre_archetype(text: str, valid_ids: list[str] | None = None) -> str:
+    """Classify policy text into the strongest matching HK JRE tension archetype."""
+    allowed = set(valid_ids) if valid_ids is not None else set(VALID_ARCHETYPE_IDS)
+    lower = (text or "").lower()
+    best_id = (
+        valid_ids[0]
+        if valid_ids
+        else "regulation_freedom"
+    )
+    best_hits = 0
+    for arch_id, _zh, _en, _stakeholders, keywords in ARCHETYPE_CLASSIFICATION_RULES:
+        if arch_id not in allowed:
+            continue
+        hits = sum(1 for kw in keywords if kw in lower)
+        if hits > best_hits:
+            best_hits = hits
+            best_id = arch_id
+    return best_id
+
+
+def cluster_hk_jre_articles_fallback(
+    articles: list[dict[str, Any]],
+    valid_ids: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically group HK news items by tension archetype using shared taxonomy rules."""
+    if not articles:
+        return []
+    allowed = set(valid_ids) if valid_ids is not None else set(VALID_ARCHETYPE_IDS)
+
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    for art in articles:
+        blob = (
+            f"{art.get('title', '')} {art.get('summary', '')} "
+            f"{str(art.get('extracted_text', ''))[:400]}"
+        )
+        matched_arch = classify_hk_jre_archetype(blob, valid_ids=list(allowed))
+        buckets.setdefault(matched_arch, []).append(art)
+
+    live_clusters: list[dict[str, Any]] = []
+    for arch_id, label_zh, label_en, stakeholders, _kws in ARCHETYPE_CLASSIFICATION_RULES:
+        group = buckets.get(arch_id)
+        if not group:
+            continue
+        lead_zh = next((a for a in group if str(a.get("language", "")).startswith("zh")), group[0])
+        lead_en = next((a for a in group if str(a.get("language", "")).startswith("en")), group[0])
+        zh_headline = str(lead_zh.get("title", "")).strip()[:120]
+        en_headline = str(lead_en.get("title", "")).strip()[:120]
+        source_names = sorted({str(a.get("source_name", "HK Media")) for a in group[:5]})
+        summary_parts = [
+            f"綜合 {', '.join(source_names[:3])} 等 {len(group)} 篇最新報道：{zh_headline}。"
+        ]
+        for extra in group[1:3]:
+            t = str(extra.get("title", "")).strip()
+            if t and t != zh_headline:
+                summary_parts.append(f"相關動態：{t[:90]}。")
+        live_clusters.append(
+            {
+                "title_zh": f"【{label_zh}】{zh_headline}"[:280],
+                "title_en": f"[{label_en}] {en_headline}"[:280],
+                "tension_archetype": arch_id,
+                "policy_summary": " ".join(summary_parts)[:600],
+                "stakeholders": list(stakeholders),
+                "source_article_ids": [
+                    int(a["id"]) for a in group[:8] if a.get("id") is not None
+                ],
+                "score": min(96, 76 + len(group) * 2),
+            }
+        )
+    return live_clusters
+
 
 # Clean-room abstracted 5-layer executive policy essay architecture (Chinese & English)
 FIVE_LAYER_OUTLINE_ZH: list[str] = [
@@ -199,54 +447,56 @@ COMMON_SIMPLIFIED_CHARS: tuple[str, ...] = (
     "网",
 )
 
+# 6 Modern Policy Rigour Rubric Dimensions (aligned with implementation_plan.md)
 RUBRIC_DIMENSIONS: list[dict[str, str]] = [
     {
-        "dimension_id": "issue_framing_stance",
-        "name": "Problem Framing & Conditional Stance Clarity",
-        "zh_name": "問題界定與條件式立場清晰度",
+        "dimension_id": "task_coverage",
+        "name": "Task Coverage & Problem Framing",
+        "zh_name": "審題與任務覆蓋",
+    },
+    {
+        "dimension_id": "stance_tradeoffs",
+        "name": "Stance Clarity & Value Trade-offs",
+        "zh_name": "立場清晰與取捨交代",
     },
     {
         "dimension_id": "quantitative_denominator_accuracy",
-        "name": "Quantitative Rigour & Denominator Accuracy",
-        "zh_name": "數據解讀與分母口徑準確度",
+        "name": "Data Scope & Denominator Accuracy",
+        "zh_name": "數據口徑與分母準確性",
     },
     {
         "dimension_id": "multi_stakeholder_steelmanning",
-        "name": "Multi-Stakeholder Balance & Steelmanning",
-        "zh_name": "多方持份者權衡與反方剖析",
+        "name": "Strongest Counterargument (Steelmanning)",
+        "zh_name": "最強反方回應（Steelmanning）",
     },
     {
         "dimension_id": "statutory_fiscal_feasibility",
-        "name": "Statutory Authority & Fiscal/Operational Feasibility",
-        "zh_name": "法定權限、財政及執行可行性",
+        "name": "Actionable Feasibility & Statutory Authority",
+        "zh_name": "建議可執行性與法定權責意識",
     },
     {
-        "dimension_id": "distinct_recommendations",
-        "name": "Distinctness & Concrete Design of Recommendations",
-        "zh_name": "建議方案互補性與落地細節",
-    },
-    {
-        "dimension_id": "civil_service_prose_structure",
-        "name": "Structure, Signposting & Civil-Service Register",
-        "zh_name": "篇章結構與政務公文語體",
+        "dimension_id": "evidence_boundaries",
+        "name": "Evidence Boundaries (Zero Fabricated Data)",
+        "zh_name": "證據邊界（不編造數據）",
     },
 ]
 
+# 4 EO Civil-Service Writing Guardrails (aligned with implementation_plan.md)
 EO_GUARDRAILS: list[dict[str, str]] = [
     {
-        "check_name": "Formal Register & Zero Colloquialism",
-        "description": "Traditional Chinese formal written prose free of Cantonese colloquialisms (CN) or crisp official English avoiding conversational 'you/your' (EN).",
+        "check_name": "Five-Layer Structural Completeness",
+        "description": "Follows clear five-layer executive policy progression (context/stance, multi-dimensional appraisal, steelmanned counterargument, distinct safeguards/roadmap, concise conclusion).",
     },
     {
-        "check_name": "Sentence Crispness & Paragraph Focus",
-        "description": "Clear topic sentences, one core idea per paragraph, and disciplined sentence length (EN benchmark <= 22 words/sentence on average).",
+        "check_name": "Paragraph Focus & Sentence Conciseness",
+        "description": "Maintains crisp sentences and disciplined paragraphs (EN average sentence length <= 22 words; CN free of Cantonese colloquialisms like 唔/啲/喺/佢/乜 and simplified characters).",
     },
     {
-        "check_name": "Evidence Fidelity (Zero Fabricated Statistics)",
-        "description": "Relies strictly on figures supplied in the prompt/data files without inventing unverified numbers or misquoting scopes.",
+        "check_name": "Formal Register & Consistent Polarity",
+        "description": "Uses objective third-person/advisory civil-service register (avoiding conversational 'you/your') with consistent, proportionate evaluative polarity.",
     },
     {
-        "check_name": "Neutral Executive Tone & Actionable Ownership",
-        "description": "Balances competing public values objectively, avoids polemical language, and specifies accountable bureaus/timelines/KPIs.",
+        "check_name": "Constructive Civil-Service Tone (Avoid Attacking Existing Policy)",
+        "description": "Frames gaps and trade-offs constructively within institutional boundaries without polemically attacking existing government policy.",
     },
 ]

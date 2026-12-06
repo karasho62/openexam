@@ -115,3 +115,76 @@ class TestHTMLAndRealPDFExport:
         )
         with pytest.raises(RuntimeError, match="Chromium|Chrome"):
             await html_to_pdf_bytes("<html><body>Hello</body></html>")
+
+    async def test_pdf_exporter_uses_security_flags_lru_cache_and_cleans_up_on_cancel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+
+        from app.services import pdf_exporter
+
+        pdf_exporter.clear_pdf_cache()
+        captured_cmds: list[tuple[str, ...]] = []
+
+        class _FakeProc:
+            def __init__(self, out_pdf_path: str | None = None, hang: bool = False) -> None:
+                self.returncode: int | None = None
+                self.killed = False
+                self.waited = False
+                self._out_pdf_path = out_pdf_path
+                self._hang = hang
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                if self._hang:
+                    await asyncio.sleep(30)
+                if self._out_pdf_path:
+                    from pathlib import Path
+
+                    Path(self._out_pdf_path).write_bytes(b"%PDF-1.4 fake-pdf-bytes")
+                self.returncode = 0
+                return b"", b""
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            async def wait(self) -> int:
+                self.waited = True
+                return self.returncode or 0
+
+        created_procs: list[_FakeProc] = []
+        hang_next = False
+
+        async def _fake_exec(*cmd: str, **_kwargs):  # type: ignore[no-untyped-def]
+            captured_cmds.append(cmd)
+            out_path = next(
+                (arg.split("=", 1)[1] for arg in cmd if arg.startswith("--print-to-pdf=")),
+                None,
+            )
+            proc = _FakeProc(out_pdf_path=out_path, hang=hang_next)
+            created_procs.append(proc)
+            return proc
+
+        monkeypatch.setattr(pdf_exporter, "find_chromium_binary", lambda override=None: "/usr/bin/fake-chrome")
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+        html = "<html><body><h1>Cache &amp; Flags Test</h1></body></html>"
+        out1 = await html_to_pdf_bytes(html)
+        out2 = await html_to_pdf_bytes(html)
+        assert out1 == b"%PDF-1.4 fake-pdf-bytes"
+        assert out2 == out1
+        # Second call MUST hit LRU cache (only 1 Chromium invocation!)
+        assert len(captured_cmds) == 1
+        assert "--disable-javascript" in captured_cmds[0]
+        assert "--proxy-server=http://127.0.0.1:0" in captured_cmds[0]
+
+        # Cancellation / timeout MUST kill and await process in finally block
+        hang_next = True
+        task = asyncio.create_task(html_to_pdf_bytes("<html><body>Cancel me</body></html>"))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert created_procs[-1].killed is True
+        assert created_procs[-1].waited is True
+        pdf_exporter.clear_pdf_cache()

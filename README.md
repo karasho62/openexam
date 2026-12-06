@@ -39,9 +39,18 @@ Default bootstrap admin (change in `.env`): `admin@openexam.local` / `ChangeMe12
 ### 3. Docker Compose (One-Command Self-Hosting)
 ```bash
 cp .env.example .env
+# Default (zero-config SQLite):
 docker compose up --build
-# Or with PostgreSQL:
-docker compose --profile postgres up --build
+
+# Production profile with PostgreSQL 16 (waits for pg_isready healthcheck):
+DATABASE_URL=postgresql+asyncpg://openexam:openexam@postgres:5432/openexam \
+  docker compose --profile postgres up --build
+```
+
+### 4. Database Migrations (Alembic)
+```bash
+cd apps/api
+uv run alembic upgrade head
 ```
 
 ## Documentation

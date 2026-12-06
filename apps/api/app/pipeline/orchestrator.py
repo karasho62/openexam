@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.byok import BYOKConfig
@@ -15,16 +16,18 @@ from app.crawler.fetcher import crawl_pack_sources
 from app.db.models import ExamPaper, PipelineJob, PolicyCluster, SchedulerSettings, utcnow
 from app.llm.router import LLMRouter
 from app.packs.base import ExamPack, VerificationReport
-from app.packs.hk_jre.schemas import JREAnswerKeyPayload, JREPaperPayload
+from app.packs.registry import registry
 
 
 class PaperVerificationError(Exception):
     """Raised when a generated paper fails deterministic verification after all repair retries."""
 
 
-def _pack_code_token(pack_id: str) -> str:
-    if pack_id == "hk-jre":
-        return "JRE"
+def _pack_code_token(pack_id: str, code_token: str | None = None) -> str:
+    if code_token and code_token.strip():
+        return code_token.strip().upper()
+    if pack_id in registry.list_ids():
+        return registry.get(pack_id).code_token.strip().upper()
     parts = [p for p in pack_id.replace("_", "-").split("-") if p]
     return (parts[-1] if parts else "EXAM").upper()
 
@@ -33,10 +36,11 @@ async def generate_paper_code(
     db: AsyncSession,
     pack_id: str,
     as_of_date: date | None = None,
+    code_token: str | None = None,
 ) -> str:
     """Allocate a unique human-readable paper code like 2026-JRE-20261206-01."""
     target_date = as_of_date or date.today()
-    token = _pack_code_token(pack_id)
+    token = _pack_code_token(pack_id, code_token=code_token)
     prefix = f"{target_date.year}-{token}-{target_date.strftime('%Y%m%d')}-"
 
     res = await db.execute(
@@ -106,17 +110,19 @@ async def generate_single_paper(
     job_id: int | None = None,
     as_of_date: date | None = None,
     variant: int = 0,
+    is_published: bool = True,
+    mark_clusters_used: bool = True,
 ) -> ExamPaper:
-    """Run blueprint -> paper_draft -> verify/repair (up to 2 loops) -> answer_key -> save."""
+    """Run blueprint -> paper_draft -> verify/repair -> answer_key + key verification -> save."""
     target_date = as_of_date or date.today()
     date_str = target_date.isoformat()
 
     taxonomy = pack.get_taxonomy()
     cn_fallback_tension = (
-        taxonomy[variant % len(taxonomy)].id if taxonomy else "welfare_distribution"
+        taxonomy[variant % len(taxonomy)].id if taxonomy else "general"
     )
     en_fallback_tension = (
-        taxonomy[(variant + 1) % len(taxonomy)].id if taxonomy else "tech_new_economy"
+        taxonomy[(variant + 1) % len(taxonomy)].id if taxonomy else "general"
     )
 
     cn_topic = _build_topic_dict(
@@ -124,16 +130,16 @@ async def generate_single_paper(
         custom_topic=custom_topic,
         custom_context=custom_context,
         fallback_tension=cn_fallback_tension,
-        fallback_zh="香港公共政策優先次序與資源配置檢討",
-        fallback_en="Hong Kong Public Policy Resource Allocation Review",
+        fallback_zh="公共政策優先次序與資源配置檢討",
+        fallback_en="Public Policy Resource Allocation Review",
     )
     en_topic = _build_topic_dict(
         cluster=en_cluster or cluster,
         custom_topic=custom_topic if en_cluster is None else None,
         custom_context=custom_context,
         fallback_tension=en_fallback_tension,
-        fallback_zh="香港公共服務可持續發展個案研究",
-        fallback_en="Hong Kong Public Service Sustainability Case Study",
+        fallback_zh="公共服務可持續發展個案研究",
+        fallback_en="Public Service Sustainability Case Study",
     )
 
     # Stage 1: Blueprint
@@ -147,10 +153,13 @@ async def generate_single_paper(
         stage="blueprint",
         system_prompt=bp_prompt.system_prompt,
         user_prompt=bp_prompt.user_prompt,
+        response_model=pack.blueprint_schema_model(),
+        response_schema=bp_prompt.response_schema or None,
         byok=byok,
         user_id=user_id,
         job_id=job_id,
         context={
+            "pack_id": pack.pack_id,
             "difficulty_mode": difficulty_mode,
             "as_of_date": date_str,
             "cn_topic": cn_topic,
@@ -158,12 +167,15 @@ async def generate_single_paper(
             "variant": variant,
         },
     )
-    blueprint: dict[str, Any] = (
-        blueprint_raw if isinstance(blueprint_raw, dict) else {"blueprint": blueprint_raw}
-    )
+    if isinstance(blueprint_raw, BaseModel):
+        blueprint: dict[str, Any] = blueprint_raw.model_dump()
+    elif isinstance(blueprint_raw, dict):
+        blueprint = blueprint_raw
+    else:
+        blueprint = {"blueprint": blueprint_raw}
 
     # Stage 2: Paper Draft + Deterministic Verification (with up to 2 automatic LLM repair loops)
-    paper_model_cls = JREPaperPayload if pack.pack_id == "hk-jre" else None
+    paper_model_cls = pack.paper_schema_model()
     repair_errors: list[str] | None = None
     paper_dict: dict[str, Any] | None = None
     report: VerificationReport | None = None
@@ -180,10 +192,12 @@ async def generate_single_paper(
             system_prompt=paper_prompt.system_prompt,
             user_prompt=paper_prompt.user_prompt,
             response_model=paper_model_cls,
+            response_schema=paper_prompt.response_schema or None,
             byok=byok,
             user_id=user_id,
             job_id=job_id,
             context={
+                "pack_id": pack.pack_id,
                 "difficulty_mode": difficulty_mode,
                 "as_of_date": date_str,
                 "blueprint": blueprint,
@@ -216,30 +230,71 @@ async def generate_single_paper(
             f"Generated paper failed deterministic verification after 2 repair attempts: {summary}"
         )
 
-    # Stage 3: Answer Key & Marking Analysis
-    ak_model_cls = JREAnswerKeyPayload if pack.pack_id == "hk-jre" else None
-    ak_prompt = pack.build_answer_key_prompt(
-        paper_json=paper_dict,
-        blueprint=blueprint,
-        difficulty_mode=difficulty_mode,
-    )
-    ak_result, _ = await llm_router.complete_json(
-        stage="answer_key",
-        system_prompt=ak_prompt.system_prompt,
-        user_prompt=ak_prompt.user_prompt,
-        response_model=ak_model_cls,
-        byok=byok,
-        user_id=user_id,
-        job_id=job_id,
-        context={
-            "difficulty_mode": difficulty_mode,
-            "paper_json": paper_dict,
-            "blueprint": blueprint,
-            "variant": variant,
-        },
-    )
-    ak_dict = (
-        ak_result.model_dump() if isinstance(ak_result, BaseModel) else dict(ak_result)
+    # Stage 3: Answer Key & Marking Analysis + Deterministic Answer-Key Verification (1 repair retry)
+    ak_model_cls = pack.answer_key_schema_model()
+    ak_repair_errors: list[str] | None = None
+    ak_dict: dict[str, Any] | None = None
+    ak_report: VerificationReport | None = None
+
+    for ak_attempt in range(2):
+        ak_prompt = pack.build_answer_key_prompt(
+            paper_json=paper_dict,
+            blueprint=blueprint,
+            difficulty_mode=difficulty_mode,
+        )
+        ak_user_prompt = ak_prompt.user_prompt
+        if ak_repair_errors:
+            formatted = "\n".join(f"- {err}" for err in ak_repair_errors)
+            ak_user_prompt = (
+                f"{ak_user_prompt}\n\n"
+                "=== ANSWER KEY VERIFICATION REPAIR REQUIRED ===\n"
+                "Your previous answer key failed deterministic verification:\n"
+                f"{formatted}\n"
+                "Ensure EVERY planted trap_id from both questions has a concrete, non-empty "
+                "resolution in trap_resolutions."
+            )
+
+        ak_result, _ = await llm_router.complete_json(
+            stage="answer_key",
+            system_prompt=ak_prompt.system_prompt,
+            user_prompt=ak_user_prompt,
+            response_model=ak_model_cls,
+            response_schema=ak_prompt.response_schema or None,
+            byok=byok,
+            user_id=user_id,
+            job_id=job_id,
+            context={
+                "pack_id": pack.pack_id,
+                "difficulty_mode": difficulty_mode,
+                "paper_json": paper_dict,
+                "blueprint": blueprint,
+                "variant": variant,
+                "repair_attempt": ak_attempt,
+            },
+        )
+        candidate_ak = (
+            ak_result.model_dump() if isinstance(ak_result, BaseModel) else dict(ak_result)
+        )
+        ak_report = pack.verify_answer_key(paper_dict, candidate_ak)
+        if ak_report.passed:
+            ak_dict = candidate_ak
+            break
+
+        ak_repair_errors = list(ak_report.errors) or [
+            check.message for check in ak_report.checks if not check.passed
+        ]
+
+    if ak_dict is None or ak_report is None or not ak_report.passed:
+        summary = "; ".join((ak_repair_errors or ["answer key verification failed"])[:5])
+        raise PaperVerificationError(
+            f"Generated answer key failed deterministic verification after repair retry: {summary}"
+        )
+
+    combined_report = VerificationReport(
+        passed=report.passed and ak_report.passed,
+        checks=[*report.checks, *ak_report.checks],
+        errors=[*report.errors, *ak_report.errors],
+        warnings=[*report.warnings, *ak_report.warnings],
     )
 
     cn_q = paper_dict.get("chinese_question") or {}
@@ -257,30 +312,62 @@ async def generate_single_paper(
         )
     )
 
-    paper_code = await generate_paper_code(db, pack.pack_id, target_date)
-    exam_paper = ExamPaper(
-        pack_id=pack.pack_id,
-        paper_code=paper_code,
-        title_zh=title_zh,
-        title_en=title_en,
-        difficulty_mode=difficulty_mode,
-        tension_archetypes_json=tensions,
-        source_cluster_id=cluster.id if cluster is not None else None,
-        paper_json=paper_dict,
-        answer_key_json=ak_dict,
-        verification_report_json=report.model_dump(),
-        is_published=True,
-        created_by=user_id,
+    cn_cluster_id = cluster.id if cluster is not None else None
+    en_cluster_id = (
+        en_cluster.id
+        if en_cluster is not None and (cluster is None or en_cluster.id != cluster.id)
+        else None
     )
-    db.add(exam_paper)
 
-    if cluster is not None:
-        cluster.status = "used"
-    if en_cluster is not None and (cluster is None or en_cluster.id != cluster.id):
-        en_cluster.status = "used"
+    exam_paper: ExamPaper | None = None
+    last_integrity_err: IntegrityError | None = None
+    for _ in range(3):
+        paper_code = await generate_paper_code(
+            db, pack.pack_id, target_date, code_token=pack.code_token
+        )
+        candidate_row = ExamPaper(
+            pack_id=pack.pack_id,
+            paper_code=paper_code,
+            title_zh=title_zh,
+            title_en=title_en,
+            difficulty_mode=difficulty_mode,
+            tension_archetypes_json=tensions,
+            source_cluster_id=cn_cluster_id,
+            paper_json=paper_dict,
+            answer_key_json=ak_dict,
+            verification_report_json=combined_report.model_dump(),
+            is_published=is_published,
+            created_by=user_id,
+        )
+        db.add(candidate_row)
 
-    await db.commit()
-    await db.refresh(exam_paper)
+        if mark_clusters_used:
+            if cn_cluster_id is not None:
+                c_row = (
+                    await db.execute(select(PolicyCluster).where(PolicyCluster.id == cn_cluster_id))
+                ).scalar_one_or_none()
+                if c_row is not None:
+                    c_row.status = "used"
+            if en_cluster_id is not None:
+                ec_row = (
+                    await db.execute(select(PolicyCluster).where(PolicyCluster.id == en_cluster_id))
+                ).scalar_one_or_none()
+                if ec_row is not None:
+                    ec_row.status = "used"
+
+        try:
+            await db.commit()
+            await db.refresh(candidate_row)
+            exam_paper = candidate_row
+            break
+        except IntegrityError as exc:
+            await db.rollback()
+            last_integrity_err = exc
+
+    if exam_paper is None:
+        assert last_integrity_err is not None
+        raise last_integrity_err
+
     return exam_paper
 
 
@@ -298,7 +385,7 @@ def _select_diverse_cluster_pairs(
         key=lambda c: (0 if c.status == "ready" else 1, -c.score, -c.cluster_date.toordinal()),
     )
 
-    # First pick one best cluster per tension archetype to ensure breadth across the 6 archetypes
+    # First pick one best cluster per tension archetype to ensure breadth across archetypes
     diverse_pool: list[PolicyCluster] = []
     seen_archetypes: set[str] = set()
     remainder: list[PolicyCluster] = []
@@ -368,6 +455,7 @@ async def run_daily_batch(
     db.add(job)
     await db.commit()
     await db.refresh(job)
+    job_id = job.id
 
     generated: list[ExamPaper] = []
     try:
@@ -391,7 +479,7 @@ async def run_daily_batch(
                 llm_router=llm_router,
                 as_of_date=target_date,
                 user_id=triggered_by,
-                job_id=job.id,
+                job_id=job_id,
             )
             created_clusters = len(new_clusters)
 
@@ -421,16 +509,19 @@ async def run_daily_batch(
                 cluster=cn_cluster,
                 en_cluster=en_cluster,
                 user_id=triggered_by,
-                job_id=job.id,
+                job_id=job_id,
                 as_of_date=target_date,
                 variant=idx,
             )
             generated.append(paper)
 
-        job.status = "completed"
+        job = (
+            await db.execute(select(PipelineJob).where(PipelineJob.id == job_id))
+        ).scalar_one()
+        job.status = "succeeded"
         job.result_paper_ids_json = [p.id for p in generated]
         job.progress_json = {
-            "phase": "completed",
+            "phase": "succeeded",
             "target_papers": resolved_count,
             "completed_papers": len(generated),
             "difficulty_mode": resolved_mode,
@@ -442,10 +533,15 @@ async def run_daily_batch(
         await db.refresh(job)
         return job, generated
     except Exception as exc:
-        job.status = "failed"
-        job.error_message = str(exc)[:1000]
-        job.result_paper_ids_json = [p.id for p in generated]
-        job.finished_at = utcnow()
-        await db.commit()
-        await db.refresh(job)
+        await db.rollback()
+        failed_job = (
+            await db.execute(select(PipelineJob).where(PipelineJob.id == job_id))
+        ).scalar_one_or_none()
+        if failed_job is not None:
+            failed_job.status = "failed"
+            failed_job.error_message = str(exc)[:1000]
+            failed_job.result_paper_ids_json = [p.id for p in generated]
+            failed_job.finished_at = utcnow()
+            await db.commit()
+            await db.refresh(failed_job)
         raise
