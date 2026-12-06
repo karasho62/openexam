@@ -1,0 +1,1 @@
+"""OpenExam Backend Application Package."""
