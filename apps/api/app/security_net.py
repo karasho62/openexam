@@ -3,21 +3,36 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import socket
 from urllib.parse import urlsplit
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_FAKE_IP_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_INTERNAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".localdomain")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
-def _is_disallowed_ip(ip: IPAddress) -> bool:
+def _allow_fake_ip_dns_default() -> bool:
+    return os.getenv("ALLOW_FAKE_IP_DNS", "true").strip().lower() not in {"0", "false", "no"}
+
+
+def _is_fake_ip_tun(ip: IPAddress) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_fake_ip_tun(ip.ipv4_mapped)
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _FAKE_IP_BENCHMARK_NET
+
+
+def _is_disallowed_ip(ip: IPAddress, *, allow_fake_ip_tun: bool = False) -> bool:
     """Return True if an IP address is loopback, private, link-local, multicast, reserved, or unspecified."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return _is_disallowed_ip(ip.ipv4_mapped)
+        return _is_disallowed_ip(ip.ipv4_mapped, allow_fake_ip_tun=allow_fake_ip_tun)
+    if allow_fake_ip_tun and _is_fake_ip_tun(ip):
+        return False
     if (
         ip.is_loopback
         or ip.is_private
@@ -54,6 +69,7 @@ def validate_outbound_url(
     *,
     require_https: bool = False,
     allow_private: bool = False,
+    allow_fake_ip_dns: bool | None = None,
 ) -> str:
     """Validate an outbound HTTP(S) URL against SSRF and unsafe schemes/hosts.
 
@@ -63,6 +79,10 @@ def validate_outbound_url(
     - Loopback, RFC1918 private, link-local (169.254.0.0/16, fe80::/10),
       CGNAT (100.64.0.0/10), multicast, unspecified, and reserved IP ranges
       unless allow_private=True.
+    - When a public multi-label FQDN resolves to RFC2544 Fake-IP TUN range
+      (198.18.0.0/15, used by Clash/Surge/Mihomo proxies) and allow_fake_ip_dns
+      is enabled, permits the FQDN while still blocking direct 198.18.x.x IP
+      literals and internal/local domain suffixes.
     """
     if not isinstance(url, str):
         raise ValueError("Outbound URL must be a string.")
@@ -85,10 +105,13 @@ def validate_outbound_url(
     if not hostname:
         raise ValueError("Outbound URL must include a valid hostname.")
 
-    if not allow_private and (hostname == "localhost" or hostname.endswith(".localhost")):
+    if not allow_private and (
+        hostname == "localhost"
+        or any(hostname.endswith(sfx) for sfx in _INTERNAL_SUFFIXES)
+    ):
         raise ValueError("Outbound URL resolves to a disallowed private or internal host.")
 
-    # Check if hostname is already an IP literal
+    # Check if hostname is already an IP literal (direct 198.18.x.x literals are NEVER exempted)
     ip_literal: IPAddress | None = None
     try:
         ip_literal = ipaddress.ip_address(hostname)
@@ -96,7 +119,7 @@ def validate_outbound_url(
         ip_literal = None
 
     if ip_literal is not None:
-        if not allow_private and _is_disallowed_ip(ip_literal):
+        if not allow_private and _is_disallowed_ip(ip_literal, allow_fake_ip_tun=False):
             raise ValueError("Outbound URL resolves to a disallowed private or internal IP address.")
         return cleaned
 
@@ -111,8 +134,12 @@ def validate_outbound_url(
     if not resolved_ips:
         raise ValueError("Outbound URL hostname resolved to no IP addresses.")
 
+    fake_ip_allowed = (
+        _allow_fake_ip_dns_default() if allow_fake_ip_dns is None else allow_fake_ip_dns
+    ) and ("." in hostname)
+
     for ip in resolved_ips:
-        if _is_disallowed_ip(ip):
+        if _is_disallowed_ip(ip, allow_fake_ip_tun=fake_ip_allowed):
             raise ValueError("Outbound URL resolves to a disallowed private or internal IP address.")
 
     return cleaned

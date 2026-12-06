@@ -85,6 +85,35 @@ class TestValidateOutboundURL:
             == "http://127.0.0.1:11434/v1"
         )
 
+    def test_fake_ip_tun_allows_public_fqdn_but_blocks_literals_and_internal_domains(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "app.security_net._resolve_host_ips",
+            lambda host, port: [ipaddress.ip_address("198.18.21.255")],
+        )
+        # Public FQDN behind Clash/Surge Fake-IP TUN passes when enabled
+        assert (
+            validate_outbound_url(
+                "https://www.info.gov.hk/gia/rss/general_zh.xml",
+                allow_fake_ip_dns=True,
+            )
+            == "https://www.info.gov.hk/gia/rss/general_zh.xml"
+        )
+        # Disabled explicitly -> blocked
+        with pytest.raises(ValueError):
+            validate_outbound_url(
+                "https://www.info.gov.hk/gia/rss/general_zh.xml",
+                allow_fake_ip_dns=False,
+            )
+        # Raw 198.18.x.x literal and internal suffixes remain strictly blocked
+        with pytest.raises(ValueError):
+            validate_outbound_url("https://198.18.21.255/secret", allow_fake_ip_dns=True)
+        with pytest.raises(ValueError):
+            validate_outbound_url("https://metadata.internal/latest", allow_fake_ip_dns=True)
+        with pytest.raises(ValueError):
+            validate_outbound_url("https://printer.local/status", allow_fake_ip_dns=True)
+
 
 class TestValidateModelName:
     @pytest.mark.parametrize(
